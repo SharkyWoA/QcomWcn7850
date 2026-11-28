@@ -74,11 +74,11 @@
 #define DBI_PORT_DEBUG0         0x0728U
 #define DBI_PORT_DEBUG1         0x072CU
 
-/* SPMI v7 offsets */
+/* SPMI v7 offsets (verified from BootResetCore.h: BR_OBS_APID_STRIDE=0x20, BR_CHNL_APID_STRIDE=0x1000) */
 #define SPMI_FEATURES           0x0004U
 #define SPMI_APID_MAP           0x2000U
 #define SPMI_CNFG_OWNER         0x0000U
-#define SPMI_OBS_STRIDE         0x0080U
+#define SPMI_OBS_STRIDE         0x0020U
 #define SPMI_CHN_STRIDE         0x1000U
 #define SPMI_PPID_SLEEPCLK      0x0BAU
 
@@ -540,7 +540,8 @@ static void wifi_load_amss_mhi(WCN7850_EXT *ext, volatile void *cfg, volatile vo
 static VOID WifiBringupThread(PVOID Ctx) {
     WCN7850_EXT *ext = (WCN7850_EXT *)Ctx;
     klog_reset(&g_WifiLog);
-    klog_str(&g_WifiLog, "=== WinQcomWcn7850 v1.0.7.0 (Mainline PCIe0 + WCN7850 MHI) ===\r\n");
+    klog_str(&g_WifiLog, "=== WinQcomWcn7850 v1.0.8.0 (Mainline PCIe0 + WCN7850 MHI) ===\r\n");
+    klog_flush(&g_WifiLog, g_WifiLogPath);
 
     volatile void *gcc  = wifi_map(SM8550_PA_GCC, 0x80000U);
     volatile void *tlmm = wifi_map(SM8550_PA_TLMM, 0x100000U);
