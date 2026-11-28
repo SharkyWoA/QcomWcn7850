@@ -514,7 +514,8 @@ static void wifi_load_amss_mhi(WCN7850_EXT *ext, volatile void *cfg, volatile vo
     uint32_t last_phase = phase, since = 0U;
     uint32_t erdb_off = mmio_read32(bar, 0x20U);
     BOOLEAN erdb_rung_m0 = FALSE;
-    for (unsigned step = 0; step < 4000U && phase != MhiDone && phase != MhiFailed; step++) {
+    BOOLEAN bhie_rekicked = FALSE;
+    for (unsigned step = 0; step < 3000U && phase != MhiDone && phase != MhiFailed; step++) {
         if (__atomic_load_n(&ext->stopping, __ATOMIC_ACQUIRE)) break;
         if (phase == MhiNeedContexts) {
             wifi_program_mhi_contexts(bar, dma_va + ctx_off, dma_pa + ctx_off, bar_sz);
@@ -530,9 +531,18 @@ static void wifi_load_amss_mhi(WCN7850_EXT *ext, volatile void *cfg, volatile vo
                 wifi_put64(bar, erdb_off + 8U, ev1_wp);
                 erdb_rung_m0 = TRUE;
             }
+            if (!bhie_rekicked && phase == MhiImageLoading && since == 100U &&
+                mhi_bar_read(&bio, boot.bhie + MHI_BHIE_TXVECSTATUS) == 0U) {
+                /* SBL may still be arming BHIe IRQ when BHI_EXECENV flips to 1; re-kick TXVECDB once after 500ms */
+                mhi_bar_write(&bio, boot.bhie + MHI_BHIE_TXVECADDR_HIGH, (uint32_t)(boot.table_addr >> 32));
+                mhi_bar_write(&bio, boot.bhie + MHI_BHIE_TXVECADDR_LOW, (uint32_t)boot.table_addr);
+                mhi_bar_write(&bio, boot.bhie + MHI_BHIE_TXVECSIZE, boot.table_size);
+                mhi_bar_write(&bio, boot.bhie + MHI_BHIE_TXVECDB, boot.seq);
+                bhie_rekicked = TRUE;
+            }
         }
         if (phase != last_phase) { last_phase = phase; since = 0U; }
-        else if (++since > 2000U) { phase = mhi_boot_timeout(&boot); break; }
+        else if (++since > 1500U) { phase = mhi_boot_timeout(&boot); break; }
         wifi_sleep_ms(5U);
     }
 
@@ -541,13 +551,20 @@ static void wifi_load_amss_mhi(WCN7850_EXT *ext, volatile void *cfg, volatile vo
     ext->mission_mode = (phase == MhiDone || ext->mhi_ee == MhiEeAmss);
     uint32_t bhist = mhi_bar_read(&bio, boot.bhi + MHI_BHI_STATUS);
     uint32_t txst  = mhi_bar_read(&bio, boot.bhie + MHI_BHIE_TXVECSTATUS);
+    uint32_t txlo  = mhi_bar_read(&bio, boot.bhie + MHI_BHIE_TXVECADDR_LOW);
+    uint32_t txsz  = mhi_bar_read(&bio, boot.bhie + MHI_BHIE_TXVECSIZE);
+    uint32_t txdb  = mhi_bar_read(&bio, boot.bhie + MHI_BHIE_TXVECDB);
     klog_str(&g_WifiLog, "[MHI] result phase="); klog_u32(&g_WifiLog, phase);
     klog_str(&g_WifiLog, " fail_ph="); klog_u32(&g_WifiLog, boot.failed_phase);
     klog_str(&g_WifiLog, " err="); klog_u32(&g_WifiLog, boot.error);
     klog_str(&g_WifiLog, " ee="); klog_u32(&g_WifiLog, ext->mhi_ee);
     klog_str(&g_WifiLog, " state="); klog_u32(&g_WifiLog, ext->mhi_state);
     klog_str(&g_WifiLog, " bhist="); klog_hex32(&g_WifiLog, bhist);
+    klog_str(&g_WifiLog, " bhie="); klog_hex32(&g_WifiLog, boot.bhie);
     klog_str(&g_WifiLog, " txst="); klog_hex32(&g_WifiLog, txst);
+    klog_str(&g_WifiLog, " txlo="); klog_hex32(&g_WifiLog, txlo);
+    klog_str(&g_WifiLog, " txsz="); klog_hex32(&g_WifiLog, txsz);
+    klog_str(&g_WifiLog, " txdb="); klog_hex32(&g_WifiLog, txdb);
     klog_str(&g_WifiLog, " seq="); klog_hex32(&g_WifiLog, boot.seq);
     klog_str(&g_WifiLog, " erdb="); klog_hex32(&g_WifiLog, erdb_off);
     klog_str(&g_WifiLog, " mission="); klog_u32(&g_WifiLog, ext->mission_mode ? 1U : 0U);
