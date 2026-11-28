@@ -1,11 +1,17 @@
 [Version]
 Signature   = "$WINDOWS NT$"
-Class       = Net
-ClassGuid   = {4d36e972-e325-11ce-bfc1-08002be10318}
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
 Provider    = %ManufacturerName%
-DriverVer   = 11/28/2026,1.0.0.0
+DriverVer   = 11/28/2026,1.0.2.0
 CatalogFile = WinQcomWcn7850.cat
 PnpLockdown = 1
+
+[SourceDisksNames]
+1 = %ManufacturerName%
+
+[SourceDisksFiles]
+WinQcomWcn7850.sys = 1
 
 [DestinationDirs]
 DefaultDestDir = 13

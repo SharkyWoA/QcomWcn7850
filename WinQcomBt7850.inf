@@ -1,0 +1,58 @@
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Bluetooth
+ClassGuid   = {e0cbf06c-cd8b-4647-bb8a-263b43f0f974}
+Provider    = %ProviderName%
+DriverVer   = 01/01/2024,1.0.5.0
+CatalogFile = WinQcomBt7850.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 12
+
+[SourceDisksNames]
+1 = %DiskName%,,,
+
+[SourceDisksFiles]
+WinQcomBt7850.sys = 1
+
+[Manufacturer]
+%ManufacturerName% = Models,NTARM64
+
+[Models.NTARM64]
+%DeviceName% = WinQcomBt7850_Device, ACPI\QCOM85B0
+
+[WinQcomBt7850_Device.NT]
+Include   = Bth.inf
+Needs     = BthMini.NT
+CopyFiles = WinQcomBt7850_Copy
+
+[WinQcomBt7850_Copy]
+WinQcomBt7850.sys
+
+[WinQcomBt7850_Device.NT.HW]
+Include = Bth.inf
+Needs   = BthMini.NT.HW
+AddReg  = WinQcomBt7850_HW_AddReg
+
+[WinQcomBt7850_HW_AddReg]
+HKR,,"LowerFilters",0x00010000,"WinQcomBt7850"
+
+[WinQcomBt7850_Device.NT.Services]
+Include    = Bth.inf
+Needs      = BthMini.NT.Services
+AddService = WinQcomBt7850, , WinQcomBt7850_Service_Inst
+
+[WinQcomBt7850_Service_Inst]
+DisplayName   = %ServiceDesc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %12%\WinQcomBt7850.sys
+
+[Strings]
+ProviderName     = "WinSheng"
+ManufacturerName = "Qualcomm / Xiaomi Pad 6S Pro"
+DiskName         = "WinSheng WCN7850 Bluetooth 5.3 Driver Disk"
+DeviceName       = "Qualcomm WCN7850 Bluetooth 5.3 (UART14)"
+ServiceDesc      = "WinSheng WCN7850 Bluetooth 5.3 BTHX LowerFilter Driver"
