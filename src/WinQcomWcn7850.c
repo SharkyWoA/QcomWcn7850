@@ -497,9 +497,13 @@ static void wifi_load_amss_mhi(WCN7850_EXT *ext, volatile void *cfg, volatile vo
     chip_power_up(&bio);
 
     MhiBoot boot;
-    MhiIo mio = { mhi_bar_read, mhi_bar_write, &bio, bar_sz };
+    uint32_t mhi_space = (bar_sz > 0x100000U) ? 0x100000U : bar_sz;
+    MhiIo mio = { mhi_bar_read, mhi_bar_write, &bio, mhi_space };
     if (mhi_boot_open(&boot, &mio) != 0) {
-        klog_str(&g_WifiLog, "[MHI] mhi_boot_open failed layout\r\n");
+        klog_str(&g_WifiLog, "[MHI] mhi_boot_open failed layout bhi="); klog_hex32(&g_WifiLog, boot.bhi);
+        klog_str(&g_WifiLog, " bhie="); klog_hex32(&g_WifiLog, boot.bhie);
+        klog_str(&g_WifiLog, " reglen="); klog_hex32(&g_WifiLog, boot.reglen);
+        klog_nl(&g_WifiLog);
         klog_flush(&g_WifiLog, g_WifiLogPath);
         MmFreeContiguousMemorySpecifyCache(dma_va, dma_total, MmCached);
         return;
