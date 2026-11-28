@@ -82,9 +82,9 @@
 #define SPMI_CHN_STRIDE         0x1000U
 #define SPMI_PPID_SLEEPCLK      0x0BAU
 
-#define WIFI_DMA_SEG_SIZE       (128U * 1024U)
+#define WIFI_DMA_SEG_SIZE       (512U * 1024U)
 #define WIFI_DMA_SBL_SIZE       (512U * 1024U)
-#define WIFI_DMA_MAX_SEGS       56U
+#define WIFI_DMA_MAX_SEGS       16U
 #define WIFI_POOL_TAG           0x30353837U /* '7850' */
 
 typedef struct _WCN7850_EXT {
