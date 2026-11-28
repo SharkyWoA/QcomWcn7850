@@ -579,10 +579,11 @@ static VOID WifiBringupThread(PVOID Ctx) {
     uint32_t gdsc_ok = ((mmio_read32(gcc, GCC_PCIE0_GDSC) >> 31) & 1U) |
                        (((mmio_read32(gcc, GCC_PCIE0_PHY_GDSC) >> 31) & 1U) << 1);
     klog_str(&g_WifiLog, "[GCC] GDSCs="); klog_u32(&g_WifiLog, gdsc_ok); klog_nl(&g_WifiLog);
+    klog_flush(&g_WifiLog, g_WifiLogPath);
     if (gdsc_ok != 3U) goto out_done;
     ext->stage = 11U;
 
-    /* RCGs, Pipe Mux (TCXO=2), Branch Votes, TCSR CLKREF, BCR pulse */
+    /* RCGs, Pipe Mux (TCXO=2), Branch Votes, TCSR CLKREF, verify branch halts BEFORE touching PARF/DBI/PHY! */
     mmio_write32(gcc, GCC_PCIE0_AUX_RCG + 4U, 0U);
     mmio_write32(gcc, GCC_PCIE0_AUX_RCG, mmio_read32(gcc, GCC_PCIE0_AUX_RCG) | 1U);
     mmio_write32(gcc, GCC_PCIE0_RCHNG_RCG + 4U, (6U << 8) | 5U);
@@ -598,11 +599,25 @@ static VOID WifiBringupThread(PVOID Ctx) {
         MmUnmapIoSpace((PVOID)clkref, 0x1000U);
     }
     KeStallExecutionProcessor(200);
+    static const uint32_t kBranches[10] = {
+        0x6B020U, 0x6B02CU, 0x6B038U, 0x6B03CU, 0x6B048U,
+        0x6B01CU, 0x10030U, 0x1003CU, 0x1004CU, 0x6B054U
+    };
+    uint32_t off_mask = 0U;
+    for (unsigned i = 0; i < 10U; i++) {
+        if (mmio_read32(gcc, kBranches[i]) & (1U << 31)) off_mask |= (1U << i);
+    }
+    klog_str(&g_WifiLog, "[GCC] branches_off="); klog_hex32(&g_WifiLog, off_mask); klog_nl(&g_WifiLog);
+    klog_flush(&g_WifiLog, g_WifiLogPath);
+    if (off_mask & ~(1U << 4)) goto out_done; /* Never touch PARF/DBI if clocks are off! */
+
     mmio_write32(gcc, GCC_PCIE0_BCR, mmio_read32(gcc, GCC_PCIE0_BCR) | 1U); KeStallExecutionProcessor(1000);
     mmio_write32(gcc, GCC_PCIE0_BCR, mmio_read32(gcc, GCC_PCIE0_BCR) & ~1U); KeStallExecutionProcessor(1000);
     mmio_write32(gcc, GCC_PCIE0_PHY_BCR, mmio_read32(gcc, GCC_PCIE0_PHY_BCR) | 1U); KeStallExecutionProcessor(1000);
     mmio_write32(gcc, GCC_PCIE0_PHY_BCR, mmio_read32(gcc, GCC_PCIE0_PHY_BCR) & ~1U); KeStallExecutionProcessor(1000);
     ext->stage = 12U;
+    klog_str(&g_WifiLog, "[GCC] resets OK -> mapping PARF/DBI/PHY\r\n");
+    klog_flush(&g_WifiLog, g_WifiLogPath);
 
     /* PARF 2.7.0 + DBI + QMP v5 PHY */
     volatile void *parf = wifi_map(PA_PCIE0_PARF, 0x3000U);
