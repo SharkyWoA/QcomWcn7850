@@ -1,10 +1,10 @@
 /*
- * s23bthx.c - Native Windows 11 ARM64 WDM BTHX Transport LowerFilter Driver
- * Target: Samsung Galaxy S23 (dm1q / SM-S911B, SM8550-AC) QCA6490 Bluetooth 5.3
+ * QcomBt7850.c - Native Windows 11 ARM64 WDM BTHX Transport LowerFilter Driver
+ * Target: Xiaomi Pad 6S Pro (sheng, SM8550) WCN7850 Bluetooth 5.3
  *
  * Device Stack (per phone's C:\Windows\INF\bth.inf [BthMini.NT]):
  *   Upper / Function Driver : BthMini.sys (+ bthport.sys class extension)
- *   LowerFilter             : s23bthx.sys (ROOT\S23BTHX)
+ *   LowerFilter             : QcomBt7850.sys (ROOT\QCOMBT7850)
  *
  * Hardware:
  *   - QUP2 Wrapper @ 0x008C0000 (QUP_HW_VER_REG = 0x30090000)
@@ -12,7 +12,7 @@
  *   - TLMM @ 0x0F100000 (GPIO76..79 fn1 UART14, GPIO81 BT_EN, GPIO204 XO_CLK)
  *   - GCC @ 0x00100000 (SE6 RCG 7.3728 MHz -> 51.2 MHz = 3,200,000 baud)
  *   - Shared QCA6490 rails + PMK8550 GPIO3 32kHz + AOSS QMP wlan_pdc
- *   - Firmware files: \??\C:\Windows\System32\drivers\{hpbtfw21.tlv,hpnv21g.bin}
+ *   - Firmware files: \??\C:\Windows\System32\drivers\{hmtbtfw20.tlv,hmtnv20.bin}
  *                     (with fallback to \??\C:\Users\Public\*)
  *
  * BthMini.sys Binary-Verified ABI:
@@ -373,7 +373,7 @@ static inline PDRIVER_CANCEL IoSetCancelRoutine(PIRP Irp, PDRIVER_CANCEL fn) {
 }
 
 /* ============================================================================
- * S23 Hardware Physical Addresses & Register Constants (from s23btprobe v1.0.0.3)
+ * SM8550 Hardware Physical Addresses & Register Constants
  * ============================================================================ */
 #define PA_GCC_BASE             0x00100000ULL
 #define SZ_GCC                  0x00060000U
@@ -541,7 +541,7 @@ static VOID LogUnlock(VOID) {
     (void)KeSetEvent(&g_LogMutex, IO_NO_INCREMENT, FALSE);
 }
 
-#define FW_BUF_CAP 184320U
+#define FW_BUF_CAP (512U * 1024U)
 static uint8_t  g_FwBuf[FW_BUF_CAP];
 
 static void LogChar(char c) {
@@ -569,7 +569,7 @@ static void LogU32(uint32_t v) {
 }
 
 static void FlushLogFile(void) {
-    static const WCHAR kLogPath[] = L"\\??\\C:\\Users\\Public\\s23bthx.log";
+    static const WCHAR kLogPath[] = L"\\??\\C:\\Users\\Public\\winsheng_bt.log";
     UNICODE_STRING us;
     OBJECT_ATTRIBUTES oa;
     IO_STATUS_BLOCK iosb;
@@ -625,7 +625,7 @@ typedef enum _RX_PARSE_STATE {
     RX_STATE_BODY = 2
 } RX_PARSE_STATE;
 
-typedef struct _S23BTHX_EXT {
+typedef struct _QCOMBT7850_EXT {
     PDEVICE_OBJECT    Fdo;
     PDEVICE_OBJECT    Pdo;
     PDEVICE_OBJECT    LowerDevice;
@@ -666,22 +666,22 @@ typedef struct _S23BTHX_EXT {
     uint32_t          LogIoctlCount;
     uint32_t          LogTxCount;
     uint32_t          LogRxCount;
-} S23BTHX_EXT, *PS23BTHX_EXT;
+} QCOMBT7850_EXT, *PQCOMBT7850_EXT;
 
-#define S23BTHX_POOL_TAG    0x33324254u               /* 'TB23', same tag as the remove lock */
+#define QCOMBT7850_POOL_TAG    0x33324254u               /* 'TB23', same tag as the remove lock */
 #define POOL_FLAG_NON_PAGED 0x0000000000000040ULL
 
 /* Buffer for one READ_HCI packet copy, kept off the 24 KB ARM64 kernel stack.
  * The per-device ReadScratch is handed out to exactly one caller at a time (atomic exchange of
  * ReadScratchBusy 0 -> 1, released only by ReleaseReadBuf). A concurrent READ_HCI that finds it busy
  * gets a non-paged pool buffer instead, so no caller ever waits and no buffer is ever shared. */
-static uint8_t *AcquireReadBuf(PS23BTHX_EXT ext) {
+static uint8_t *AcquireReadBuf(PQCOMBT7850_EXT ext) {
     if (__atomic_exchange_n(&ext->ReadScratchBusy, 1, __ATOMIC_ACQUIRE) == 0) return ext->ReadScratch;
-    return (uint8_t *)ExAllocatePool2(POOL_FLAG_NON_PAGED, MAX_PKT_BYTES, S23BTHX_POOL_TAG);
+    return (uint8_t *)ExAllocatePool2(POOL_FLAG_NON_PAGED, MAX_PKT_BYTES, QCOMBT7850_POOL_TAG);
 }
-static void ReleaseReadBuf(PS23BTHX_EXT ext, uint8_t *buf) {
+static void ReleaseReadBuf(PQCOMBT7850_EXT ext, uint8_t *buf) {
     if (buf == ext->ReadScratch) __atomic_store_n(&ext->ReadScratchBusy, 0, __ATOMIC_RELEASE);
-    else if (buf) ExFreePoolWithTag(buf, S23BTHX_POOL_TAG);
+    else if (buf) ExFreePoolWithTag(buf, QCOMBT7850_POOL_TAG);
 }
 
 /* ============================================================================
@@ -952,11 +952,12 @@ static void EnsureQca6490SharedRails(void) {
             uint32_t a = CmdDbLookup(db, clkNames[i]);
             if (a != 0U) (void)RpmhWriteTcs0(rsc, a + 0x4U, 1U);
         }
+        VoteRailNpm(db, rsc, "smpg5",  850U);
         VoteRailNpm(db, rsc, "ldob15", 1800U);
-        VoteRailNpm(db, rsc, "smpg2",  1012U);
-        VoteRailNpm(db, rsc, "smpe4",  966U);
-        VoteRailNpm(db, rsc, "smpg6",  1900U);
-        VoteRailNpm(db, rsc, "smpg4",  1350U);
+        VoteRailNpm(db, rsc, "smpg2",  850U);
+        VoteRailNpm(db, rsc, "smpe4",  950U);
+        VoteRailNpm(db, rsc, "smpg4",  1300U);
+        VoteRailNpm(db, rsc, "smpg6",  1860U);
         SleepMs(10U);
         LogStr("  QCA6490 VRM rails voted\r\n");
     }
@@ -1078,7 +1079,7 @@ static BOOLEAN GeniWaitTxFifoSpace(volatile uint8_t *se, uint32_t txDepth, uint3
     return ((Rd32(se, SE_GENI_TX_FIFO_STATUS) & 0x0FFFFFFFU) < limit) ? TRUE : FALSE;
 }
 
-static BOOLEAN GeniTxRaw(PS23BTHX_EXT ext, const uint8_t *pkt, uint32_t len) {
+static BOOLEAN GeniTxRaw(PQCOMBT7850_EXT ext, const uint8_t *pkt, uint32_t len) {
     volatile uint8_t *se = ext->Se;
     if (!se || len == 0U) return FALSE;
 
@@ -1152,7 +1153,7 @@ static uint32_t GeniRxDrainFilterIbsBoot(volatile uint8_t *se, uint8_t *out, uin
     return curLen;
 }
 
-static uint32_t GeniRxHciEventBoot(PS23BTHX_EXT ext, uint8_t *out, uint32_t maxOut, uint32_t timeoutMs) {
+static uint32_t GeniRxHciEventBoot(PQCOMBT7850_EXT ext, uint8_t *out, uint32_t maxOut, uint32_t timeoutMs) {
     volatile uint8_t *se = ext->Se;
     uint32_t len = 0, quietMs = 0;
     BOOLEAN acked = FALSE;
@@ -1211,8 +1212,8 @@ static BOOLEAN PatchNvmTagsInMemory(uint8_t *buf, uint32_t fileLen, uint8_t targ
             BOOLEAN isPh = (td[0] == 0xADU && td[1] == 0x5AU && td[2] == 0U && td[3] == 0U && td[4] == 0U && td[5] == 0U);
             BOOLEAN isZr = (td[0] == 0U && td[1] == 0U && td[2] == 0U && td[3] == 0U && td[4] == 0U && td[5] == 0U);
             if (isPh || isZr) {
-                static const uint8_t kS23Mac[6] = { 0x90U, 0x64U, 0x23U, 0x53U, 0x23U, 0x02U };
-                MemCopy(td, kS23Mac, 6);
+                static const uint8_t kShengBtMac[6] = { 0x90U, 0x64U, 0x23U, 0x53U, 0x23U, 0x02U };
+                MemCopy(td, kShengBtMac, 6);
             }
         } else if (tagId == EDL_TAG_ID_HCI && tagLen >= 3U) {
             td[0] = (uint8_t)(td[0] & ~0x80U); /* IBS=0 */
@@ -1225,7 +1226,7 @@ static BOOLEAN PatchNvmTagsInMemory(uint8_t *buf, uint32_t fileLen, uint8_t targ
     return TRUE;
 }
 
-static BOOLEAN StreamTlvToQca6490(PS23BTHX_EXT ext, const char *label, const uint8_t *data,
+static BOOLEAN StreamTlvToQca6490(PQCOMBT7850_EXT ext, const char *label, const uint8_t *data,
                                   uint32_t totalLen, uint8_t dnldMode) {
     uint8_t pkt[256];
     uint8_t rx[64];
@@ -1272,7 +1273,7 @@ static BOOLEAN StreamTlvToQca6490(PS23BTHX_EXT ext, const char *label, const uin
     return TRUE;
 }
 
-static NTSTATUS InitQca6490Hardware(PS23BTHX_EXT ext) {
+static NTSTATUS InitQca6490Hardware(PQCOMBT7850_EXT ext) {
     LogStr("InitQca6490Hardware starting...\r\n");
     ext->Gcc     = MapPhys(PA_GCC_BASE, SZ_GCC);
     ext->Tlmm    = MapPhys(PA_TLMM_BASE, SZ_TLMM);
@@ -1374,16 +1375,21 @@ static NTSTATUS InitQca6490Hardware(PS23BTHX_EXT ext) {
     Wr32(se, SE_GENI_S_IRQ_EN, 0x0C00003FU);
     Wr32(se, SE_GENI_S_CMD0, UART_START_READ);
 
-    /* Pulse BT_EN (GPIO81) + XO_CLK (GPIO204, EGPIO_ENABLE) */
-    SetTlmmPin(ext->Tlmm, GPIO_BT_EN,  0x0201U, 0);
-    SetTlmmPin(ext->Tlmm, GPIO_XO_CLK, 0x1201U, 0);
-    SleepMs(50U);
-    SetTlmmPin(ext->Tlmm, GPIO_XO_CLK, 0x13C3U, 1);
-    KeStallExecutionProcessor(200U);
-    SetTlmmPin(ext->Tlmm, GPIO_BT_EN,  0x0201U, 1);
-    SleepMs(5U);
-    SetTlmmPin(ext->Tlmm, GPIO_XO_CLK, 0x1201U, 0);
-    SleepMs(150U);
+    /* Xiaomi Pad 6S Pro (sheng) WCN7850 BT_EN sequence (per BluetoothProbe.cpp: GPIO81 16mA, no GPIO204) */
+    SetTlmmPin(ext->Tlmm, GPIO_UART14_CTS, 1U, 0);
+    SetTlmmPin(ext->Tlmm, GPIO_UART14_RTS, 1U, 0);
+    SetTlmmPin(ext->Tlmm, GPIO_UART14_TX,  3U, 0);
+    SetTlmmPin(ext->Tlmm, GPIO_UART14_RX,  3U, 0);
+    SetTlmmPin(ext->Tlmm, GPIO_SW_CTRL,    1U, 0);
+    SetTlmmPin(ext->Tlmm, GPIO_BT_EN,  (7U << 6) | (1U << 9), 0);
+    SleepMs(100U);
+    SetTlmmPin(ext->Tlmm, GPIO_BT_EN,  (7U << 6) | (1U << 9), 1);
+    SleepMs(60U);
+    SetTlmmPin(ext->Tlmm, GPIO_UART14_CTS, (1U << 2) | 1U, 0);
+    SetTlmmPin(ext->Tlmm, GPIO_UART14_RTS, (1U << 2) | 1U, 0);
+    SetTlmmPin(ext->Tlmm, GPIO_UART14_TX,  (1U << 2) | 3U, 0);
+    SetTlmmPin(ext->Tlmm, GPIO_UART14_RX,  (1U << 2) | 3U, 0);
+    SleepMs(40U);
     GeniFlushAllRxBoot(se);
 
     /* Verify ROM responds to HCI_Reset + EDL_PATCH_VER_REQ */
@@ -1428,34 +1434,34 @@ static NTSTATUS InitQca6490Hardware(PS23BTHX_EXT ext) {
     GeniFlushAllRxBoot(se);
     LogStr("  Switched UART14 to 3,200,000 baud\r\n");
 
-    /* Download hpbtfw21.tlv */
+    /* Download hmtbtfw20.tlv */
     uint32_t patchLen = 0;
-    if (!LoadFwWithFallback(L"\\??\\C:\\Windows\\System32\\drivers\\hpbtfw21.tlv",
-                            L"\\??\\C:\\Users\\Public\\hpbtfw21.tlv",
+    if (!LoadFwWithFallback(L"\\??\\C:\\Windows\\System32\\drivers\\qca\\hmtbtfw20.tlv",
+                            L"\\??\\C:\\Users\\Public\\hmtbtfw20.tlv",
                             g_FwBuf, FW_BUF_CAP, &patchLen) ||
         patchLen < 32U || g_FwBuf[0] != TLV_TYPE_PATCH) {
-        LogStr("[ERR] Failed to load hpbtfw21.tlv\r\n");
+        LogStr("[ERR] Failed to load hmtbtfw20.tlv\r\n");
         FlushLogFile();
         return STATUS_UNSUCCESSFUL;
     }
     uint8_t dnldMode = g_FwBuf[14];
-    if (!StreamTlvToQca6490(ext, "hpbtfw21.tlv", g_FwBuf, patchLen, dnldMode)) {
+    if (!StreamTlvToQca6490(ext, "hmtbtfw20.tlv", g_FwBuf, patchLen, dnldMode)) {
         FlushLogFile();
         return STATUS_UNSUCCESSFUL;
     }
     SleepMs(10U);
 
-    /* Download hpnv21g.bin */
+    /* Download hmtnv20.bin */
     uint32_t nvmLen = 0;
-    if (!LoadFwWithFallback(L"\\??\\C:\\Windows\\System32\\drivers\\hpnv21g.bin",
-                            L"\\??\\C:\\Users\\Public\\hpnv21g.bin",
+    if (!LoadFwWithFallback(L"\\??\\C:\\Windows\\System32\\drivers\\qca\\hmtnv20.bin",
+                            L"\\??\\C:\\Users\\Public\\hmtnv20.bin",
                             g_FwBuf, FW_BUF_CAP, &nvmLen) ||
         !PatchNvmTagsInMemory(g_FwBuf, nvmLen, QCA_BAUDRATE_3200000)) {
-        LogStr("[ERR] Failed to load/patch hpnv21g.bin\r\n");
+        LogStr("[ERR] Failed to load/patch hmtnv20.bin\r\n");
         FlushLogFile();
         return STATUS_UNSUCCESSFUL;
     }
-    if (!StreamTlvToQca6490(ext, "hpnv21g.bin", g_FwBuf, nvmLen, QCA_SKIP_EVT_NONE)) {
+    if (!StreamTlvToQca6490(ext, "hmtnv20.bin", g_FwBuf, nvmLen, QCA_SKIP_EVT_NONE)) {
         FlushLogFile();
         return STATUS_UNSUCCESSFUL;
     }
@@ -1533,11 +1539,11 @@ static BOOLEAN RingPop(HCI_PKT_RING *r, uint8_t *out, uint32_t cap, uint32_t *le
     return TRUE;
 }
 
-static VOID S23BthxCancelIrp(PDEVICE_OBJECT devObj, PIRP irp) {
+static VOID QcomBtCancelIrp(PDEVICE_OBJECT devObj, PIRP irp) {
     IoReleaseCancelSpinLock(irp->CancelIrql);
     /* devObj is the device the IRP is queued on (our filter DO = current stack location), so this is the
      * extension that owns the queues: no global needed, and correct with more than one instance. */
-    PS23BTHX_EXT ext = devObj ? (PS23BTHX_EXT)devObj->DeviceExtension : NULL;
+    PQCOMBT7850_EXT ext = devObj ? (PQCOMBT7850_EXT)devObj->DeviceExtension : NULL;
     if (ext) {
         KIRQL oldIrql = KeAcquireSpinLockRaiseToDpc(&ext->IoLock);
         (void)(QueueRemove(&ext->TxQueue, irp) ||
@@ -1576,8 +1582,8 @@ static NTSTATUS CompleteReadIrpWithPacket(PIRP irp, UCHAR pktType, const uint8_t
 /* ============================================================================
  * TX & RX Kernel Worker Threads
  * ============================================================================ */
-static VOID S23BthxTxThread(PVOID ctx) {
-    PS23BTHX_EXT ext = (PS23BTHX_EXT)ctx;
+static VOID QcomBtTxThread(PVOID ctx) {
+    PQCOMBT7850_EXT ext = (PQCOMBT7850_EXT)ctx;
 
     for (;;) {
         if (ext->Stopping) break;
@@ -1654,7 +1660,7 @@ static VOID S23BthxTxThread(PVOID ctx) {
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
-static VOID DeliverRxPacket(PS23BTHX_EXT ext, UCHAR pktType, const uint8_t *pkt, uint32_t pktLen) {
+static VOID DeliverRxPacket(PQCOMBT7850_EXT ext, UCHAR pktType, const uint8_t *pkt, uint32_t pktLen) {
     if (ext->LogRxCount < 80U) {
         ext->LogRxCount++;
         LogLock();
@@ -1691,7 +1697,7 @@ static VOID DeliverRxPacket(PS23BTHX_EXT ext, UCHAR pktType, const uint8_t *pkt,
     }
 }
 
-static VOID ProcessRxByte(PS23BTHX_EXT ext, uint8_t ch) {
+static VOID ProcessRxByte(PQCOMBT7850_EXT ext, uint8_t ch) {
     switch (ext->RxState) {
     case RX_STATE_IDLE:
         if (ch == 0xFDU) {
@@ -1770,8 +1776,8 @@ static VOID ProcessRxByte(PS23BTHX_EXT ext, uint8_t ch) {
     }
 }
 
-static VOID S23BthxRxThread(PVOID ctx) {
-    PS23BTHX_EXT ext = (PS23BTHX_EXT)ctx;
+static VOID QcomBtRxThread(PVOID ctx) {
+    PQCOMBT7850_EXT ext = (PQCOMBT7850_EXT)ctx;
     volatile uint8_t *se = ext->Se;
     uint32_t idleSpin = 0;
 
@@ -1811,9 +1817,9 @@ static VOID S23BthxRxThread(PVOID ctx) {
 /* ============================================================================
  * IOCTL_BTHX_* Dispatch (METHOD_NEITHER via DEVICE_CONTROL & INTERNAL_DEVICE_CONTROL)
  * ============================================================================ */
-static NTSTATUS S23BthxDispatchIoctl(PDEVICE_OBJECT fdo, PIRP irp) {
-    PS23BTHX_EXT ext = (PS23BTHX_EXT)fdo->DeviceExtension;
-    NTSTATUS rl = IoAcquireRemoveLockEx(&ext->RemoveLock, irp, "s23bthx", 1, sizeof(IO_REMOVE_LOCK));
+static NTSTATUS QcomBtDispatchIoctl(PDEVICE_OBJECT fdo, PIRP irp) {
+    PQCOMBT7850_EXT ext = (PQCOMBT7850_EXT)fdo->DeviceExtension;
+    NTSTATUS rl = IoAcquireRemoveLockEx(&ext->RemoveLock, irp, "QcomBt7850", 1, sizeof(IO_REMOVE_LOCK));
     if (!NT_SUCCESS(rl)) {
         irp->IoStatus.Status = rl;
         irp->IoStatus.Information = 0;
@@ -1900,7 +1906,7 @@ static NTSTATUS S23BthxDispatchIoctl(PDEVICE_OBJECT fdo, PIRP irp) {
             return STATUS_NO_SUCH_DEVICE;
         }
         KIRQL oldIrql = KeAcquireSpinLockRaiseToDpc(&ext->IoLock);
-        /* Re-check Stopping under IoLock (like READ_HCI): S23BthxStopHw sets it before draining the
+        /* Re-check Stopping under IoLock (like READ_HCI): QcomBtStopHw sets it before draining the
          * queues under this lock, so an IRP queued after the drain would never be completed. */
         if (ext->TxQueue.Count >= MAX_PENDING_IRP || ext->Stopping) {
             NTSTATUS rej = ext->Stopping ? STATUS_NO_SUCH_DEVICE : STATUS_INSUFFICIENT_RESOURCES;
@@ -1912,7 +1918,7 @@ static NTSTATUS S23BthxDispatchIoctl(PDEVICE_OBJECT fdo, PIRP irp) {
             return rej;
         }
         IoMarkIrpPending(irp);
-        IoSetCancelRoutine(irp, S23BthxCancelIrp);
+        IoSetCancelRoutine(irp, QcomBtCancelIrp);
         if (irp->Cancel && IoSetCancelRoutine(irp, NULL) != NULL) {
             KeReleaseSpinLock(&ext->IoLock, oldIrql);
             irp->IoStatus.Status = STATUS_CANCELLED;
@@ -1972,7 +1978,7 @@ static NTSTATUS S23BthxDispatchIoctl(PDEVICE_OBJECT fdo, PIRP irp) {
                 return STATUS_INSUFFICIENT_RESOURCES;
             }
             IoMarkIrpPending(irp);
-            IoSetCancelRoutine(irp, S23BthxCancelIrp);
+            IoSetCancelRoutine(irp, QcomBtCancelIrp);
             if (irp->Cancel && IoSetCancelRoutine(irp, NULL) != NULL) {
                 KeReleaseSpinLock(&ext->IoLock, oldIrql);
                 ReleaseReadBuf(ext, pktCopy);
@@ -2013,17 +2019,17 @@ static NTSTATUS S23BthxDispatchIoctl(PDEVICE_OBJECT fdo, PIRP irp) {
 /* ============================================================================
  * PnP, Power, Create/Close/PassThrough & Unload
  * ============================================================================ */
-static NTSTATUS S23SyncComp(PDEVICE_OBJECT dev, PIRP irp, PVOID ctx) {
+static NTSTATUS QcomBtSyncComp(PDEVICE_OBJECT dev, PIRP irp, PVOID ctx) {
     (void)dev; (void)irp;
     KeSetEvent((PKEVENT)ctx, IO_NO_INCREMENT, FALSE);
     return STATUS_MORE_PROCESSING_REQUIRED;
 }
 
-static NTSTATUS S23SendIrpSync(PDEVICE_OBJECT target, PIRP irp) {
+static NTSTATUS QcomBtSendIrpSync(PDEVICE_OBJECT target, PIRP irp) {
     KEVENT ev;
     KeInitializeEvent(&ev, NotificationEvent, FALSE);
     IoCopyCurrentIrpStackLocationToNext(irp);
-    IoSetCompletionRoutine(irp, S23SyncComp, &ev);
+    IoSetCompletionRoutine(irp, QcomBtSyncComp, &ev);
     NTSTATUS st = IofCallDriver(target, irp);
     if (st == STATUS_PENDING) {
         KeWaitForSingleObject(&ev, Executive, KernelMode, FALSE, NULL);
@@ -2032,7 +2038,7 @@ static NTSTATUS S23SendIrpSync(PDEVICE_OBJECT target, PIRP irp) {
     return st;
 }
 
-static VOID DrainAndCancelQueue(PS23BTHX_EXT ext, IRP_QUEUE *q) {
+static VOID DrainAndCancelQueue(PQCOMBT7850_EXT ext, IRP_QUEUE *q) {
     for (;;) {
         KIRQL oldIrql = KeAcquireSpinLockRaiseToDpc(&ext->IoLock);
         PIRP irp = QueuePop(q);
@@ -2050,7 +2056,7 @@ static VOID DrainAndCancelQueue(PS23BTHX_EXT ext, IRP_QUEUE *q) {
     }
 }
 
-static VOID S23BthxStopHw(PS23BTHX_EXT ext) {
+static VOID QcomBtStopHw(PQCOMBT7850_EXT ext) {
     ext->Stopping = 1;
     ext->HwReady = FALSE;
     KeSetEvent(&ext->StopEvent, IO_NO_INCREMENT, FALSE);
@@ -2082,7 +2088,7 @@ static VOID S23BthxStopHw(PS23BTHX_EXT ext) {
     if (ext->Gcc)     { MmUnmapIoSpace((PVOID)ext->Gcc, SZ_GCC); ext->Gcc = NULL; }
 }
 
-static NTSTATUS SpawnWorker(PKSTART_ROUTINE fn, PS23BTHX_EXT ext, PVOID *objOut) {
+static NTSTATUS SpawnWorker(PKSTART_ROUTINE fn, PQCOMBT7850_EXT ext, PVOID *objOut) {
     OBJECT_ATTRIBUTES oa;
     MemZero(&oa, sizeof(oa));
     oa.Length = sizeof(oa);
@@ -2095,9 +2101,9 @@ static NTSTATUS SpawnWorker(PKSTART_ROUTINE fn, PS23BTHX_EXT ext, PVOID *objOut)
     return ost;
 }
 
-static NTSTATUS S23BthxPnp(PDEVICE_OBJECT fdo, PIRP irp) {
-    PS23BTHX_EXT ext = (PS23BTHX_EXT)fdo->DeviceExtension;
-    NTSTATUS rl = IoAcquireRemoveLockEx(&ext->RemoveLock, irp, "s23bthx", 1, sizeof(IO_REMOVE_LOCK));
+static NTSTATUS QcomBtPnp(PDEVICE_OBJECT fdo, PIRP irp) {
+    PQCOMBT7850_EXT ext = (PQCOMBT7850_EXT)fdo->DeviceExtension;
+    NTSTATUS rl = IoAcquireRemoveLockEx(&ext->RemoveLock, irp, "QcomBt7850", 1, sizeof(IO_REMOVE_LOCK));
     if (!NT_SUCCESS(rl)) {
         irp->IoStatus.Status = rl;
         irp->IoStatus.Information = 0;
@@ -2107,24 +2113,24 @@ static NTSTATUS S23BthxPnp(PDEVICE_OBJECT fdo, PIRP irp) {
 
     UCHAR mn = IoGetCurrentIrpStackLocation(irp)->MinorFunction;
     if (mn == IRP_MN_START_DEVICE) {
-        NTSTATUS st = S23SendIrpSync(ext->LowerDevice, irp);
+        NTSTATUS st = QcomBtSendIrpSync(ext->LowerDevice, irp);
         if (NT_SUCCESS(st) && !ext->HwReady) {
             ext->Stopping = 0;
             st = InitQca6490Hardware(ext);
             if (NT_SUCCESS(st)) {
                 ext->HwReady = TRUE;
-                NTSTATUS t1 = SpawnWorker(S23BthxTxThread, ext, &ext->TxThreadObj);
-                NTSTATUS t2 = SpawnWorker(S23BthxRxThread, ext, &ext->RxThreadObj);
+                NTSTATUS t1 = SpawnWorker(QcomBtTxThread, ext, &ext->TxThreadObj);
+                NTSTATUS t2 = SpawnWorker(QcomBtRxThread, ext, &ext->RxThreadObj);
                 if (!NT_SUCCESS(t1) || !NT_SUCCESS(t2)) {
                     LogLock();
                     LogStr("[ERR] Failed to spawn TX/RX worker threads\r\n");
                     FlushLogFile();
                     LogUnlock();
-                    S23BthxStopHw(ext);
+                    QcomBtStopHw(ext);
                     st = STATUS_INSUFFICIENT_RESOURCES;
                 } else {
                     LogLock();
-                    LogStr("s23bthx START_DEVICE complete (TX/RX workers active)\r\n");
+                    LogStr("QcomBt7850 START_DEVICE complete (TX/RX workers active)\r\n");
                     FlushLogFile();
                     LogUnlock();
                 }
@@ -2137,7 +2143,7 @@ static NTSTATUS S23BthxPnp(PDEVICE_OBJECT fdo, PIRP irp) {
     }
 
     if (mn == IRP_MN_STOP_DEVICE || mn == IRP_MN_SURPRISE_REMOVAL) {
-        S23BthxStopHw(ext);
+        QcomBtStopHw(ext);
         irp->IoStatus.Status = STATUS_SUCCESS;
         IoSkipCurrentIrpStackLocation(irp);
         NTSTATUS st = IofCallDriver(ext->LowerDevice, irp);
@@ -2147,14 +2153,14 @@ static NTSTATUS S23BthxPnp(PDEVICE_OBJECT fdo, PIRP irp) {
 
     if (mn == IRP_MN_REMOVE_DEVICE) {
         IoReleaseRemoveLockAndWaitEx(&ext->RemoveLock, irp, sizeof(IO_REMOVE_LOCK));
-        S23BthxStopHw(ext);
+        QcomBtStopHw(ext);
         irp->IoStatus.Status = STATUS_SUCCESS;
         IoSkipCurrentIrpStackLocation(irp);
         NTSTATUS st = IofCallDriver(ext->LowerDevice, irp);
         IoDetachDevice(ext->LowerDevice);
         IoDeleteDevice(fdo);
         LogLock();
-        LogStr("s23bthx REMOVE_DEVICE done\r\n");
+        LogStr("QcomBt7850 REMOVE_DEVICE done\r\n");
         FlushLogFile();
         LogUnlock();
         return st;
@@ -2171,9 +2177,9 @@ static NTSTATUS S23BthxPnp(PDEVICE_OBJECT fdo, PIRP irp) {
     return st;
 }
 
-static NTSTATUS S23BthxPower(PDEVICE_OBJECT fdo, PIRP irp) {
-    PS23BTHX_EXT ext = (PS23BTHX_EXT)fdo->DeviceExtension;
-    NTSTATUS st = IoAcquireRemoveLockEx(&ext->RemoveLock, irp, "s23bthx", 1, sizeof(IO_REMOVE_LOCK));
+static NTSTATUS QcomBtPower(PDEVICE_OBJECT fdo, PIRP irp) {
+    PQCOMBT7850_EXT ext = (PQCOMBT7850_EXT)fdo->DeviceExtension;
+    NTSTATUS st = IoAcquireRemoveLockEx(&ext->RemoveLock, irp, "QcomBt7850", 1, sizeof(IO_REMOVE_LOCK));
     if (!NT_SUCCESS(st)) {
         PoStartNextPowerIrp(irp);
         irp->IoStatus.Status = st;
@@ -2188,9 +2194,9 @@ static NTSTATUS S23BthxPower(PDEVICE_OBJECT fdo, PIRP irp) {
     return st;
 }
 
-static NTSTATUS S23BthxPassDown(PDEVICE_OBJECT fdo, PIRP irp) {
-    PS23BTHX_EXT ext = (PS23BTHX_EXT)fdo->DeviceExtension;
-    NTSTATUS rl = IoAcquireRemoveLockEx(&ext->RemoveLock, irp, "s23bthx", 1, sizeof(IO_REMOVE_LOCK));
+static NTSTATUS QcomBtPassDown(PDEVICE_OBJECT fdo, PIRP irp) {
+    PQCOMBT7850_EXT ext = (PQCOMBT7850_EXT)fdo->DeviceExtension;
+    NTSTATUS rl = IoAcquireRemoveLockEx(&ext->RemoveLock, irp, "QcomBt7850", 1, sizeof(IO_REMOVE_LOCK));
     if (!NT_SUCCESS(rl)) {
         irp->IoStatus.Status = rl;
         irp->IoStatus.Information = 0;
@@ -2203,9 +2209,9 @@ static NTSTATUS S23BthxPassDown(PDEVICE_OBJECT fdo, PIRP irp) {
     return st;
 }
 
-static NTSTATUS S23BthxAddDevice(PDRIVER_OBJECT drv, PDEVICE_OBJECT pdo) {
+static NTSTATUS QcomBtAddDevice(PDRIVER_OBJECT drv, PDEVICE_OBJECT pdo) {
     PDEVICE_OBJECT fiDo = NULL;
-    NTSTATUS st = IoCreateDevice(drv, sizeof(S23BTHX_EXT), NULL,
+    NTSTATUS st = IoCreateDevice(drv, sizeof(QCOMBT7850_EXT), NULL,
                                  FILE_DEVICE_BLUETOOTH, FILE_DEVICE_SECURE_OPEN,
                                  FALSE, &fiDo);
     if (!NT_SUCCESS(st) || !fiDo) {
@@ -2216,7 +2222,7 @@ static NTSTATUS S23BthxAddDevice(PDRIVER_OBJECT drv, PDEVICE_OBJECT pdo) {
         return st;
     }
 
-    PS23BTHX_EXT ext = (PS23BTHX_EXT)fiDo->DeviceExtension;
+    PQCOMBT7850_EXT ext = (PQCOMBT7850_EXT)fiDo->DeviceExtension;
     MemZero(ext, sizeof(*ext));
     ext->Fdo = fiDo;
     ext->Pdo = pdo;
@@ -2236,23 +2242,23 @@ static NTSTATUS S23BthxAddDevice(PDRIVER_OBJECT drv, PDEVICE_OBJECT pdo) {
     fiDo->Flags |= (ext->LowerDevice->Flags & (DO_POWER_PAGABLE)) | 0;
     fiDo->Flags &= ~DO_DEVICE_INITIALIZING;
     LogLock();
-    LogStr("s23bthx AddDevice OK\r\n");
+    LogStr("QcomBt7850 AddDevice OK\r\n");
     FlushLogFile();
     LogUnlock();
     return STATUS_SUCCESS;
 }
 
-static VOID S23BthxUnload(PDRIVER_OBJECT drv) {
+static VOID QcomBtUnload(PDRIVER_OBJECT drv) {
     (void)drv;
     LogLock();
-    LogStr("s23bthx DriverUnload\r\n");
+    LogStr("QcomBt7850 DriverUnload\r\n");
     FlushLogFile();
     LogUnlock();
 }
 
 /* Forced .reloc anchors for ARM64 /DYNAMICBASE */
 NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath);
-PVOID gRelocAnchors[2] = { (PVOID)&DriverEntry, (PVOID)&S23BthxUnload };
+PVOID gRelocAnchors[2] = { (PVOID)&DriverEntry, (PVOID)&QcomBtUnload };
 volatile ULONG gRelocTouch = 1u;
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) {
@@ -2262,19 +2268,19 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
     }
     KeInitializeEvent(&g_LogMutex, SynchronizationEvent, TRUE);
     LogLock();
-    LogStr("=== s23bthx.sys v1.0.0.6 (ARM64 WDM BTHX LowerFilter) DriverEntry ===\r\n");
+    LogStr("=== QcomBt7850.sys v1.0.0.6 (ARM64 WDM BTHX LowerFilter) DriverEntry ===\r\n");
     FlushLogFile();
     LogUnlock();
 
-    DriverObject->MajorFunction[IRP_MJ_CREATE]                  = S23BthxPassDown;
-    DriverObject->MajorFunction[IRP_MJ_CLOSE]                   = S23BthxPassDown;
-    DriverObject->MajorFunction[IRP_MJ_CLEANUP]                 = S23BthxPassDown;
-    DriverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL]          = S23BthxDispatchIoctl;
-    DriverObject->MajorFunction[IRP_MJ_INTERNAL_DEVICE_CONTROL] = S23BthxDispatchIoctl;
-    DriverObject->MajorFunction[IRP_MJ_POWER]                   = S23BthxPower;
-    DriverObject->MajorFunction[IRP_MJ_SYSTEM_CONTROL]          = S23BthxPassDown;
-    DriverObject->MajorFunction[IRP_MJ_PNP]                     = S23BthxPnp;
-    DriverObject->DriverExtension->AddDevice                    = S23BthxAddDevice;
-    DriverObject->DriverUnload                                  = S23BthxUnload;
+    DriverObject->MajorFunction[IRP_MJ_CREATE]                  = QcomBtPassDown;
+    DriverObject->MajorFunction[IRP_MJ_CLOSE]                   = QcomBtPassDown;
+    DriverObject->MajorFunction[IRP_MJ_CLEANUP]                 = QcomBtPassDown;
+    DriverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL]          = QcomBtDispatchIoctl;
+    DriverObject->MajorFunction[IRP_MJ_INTERNAL_DEVICE_CONTROL] = QcomBtDispatchIoctl;
+    DriverObject->MajorFunction[IRP_MJ_POWER]                   = QcomBtPower;
+    DriverObject->MajorFunction[IRP_MJ_SYSTEM_CONTROL]          = QcomBtPassDown;
+    DriverObject->MajorFunction[IRP_MJ_PNP]                     = QcomBtPnp;
+    DriverObject->DriverExtension->AddDevice                    = QcomBtAddDevice;
+    DriverObject->DriverUnload                                  = QcomBtUnload;
     return STATUS_SUCCESS;
 }

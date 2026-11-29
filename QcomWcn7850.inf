@@ -3,15 +3,15 @@ Signature   = "$WINDOWS NT$"
 Class       = System
 ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
 Provider    = %ManufacturerName%
-DriverVer=01/01/2024,1.0.15.0
-CatalogFile = WinQcomWcn7850.cat
+DriverVer   = 11/29/2026,2.0.0.0
+CatalogFile = QcomWcn7850.cat
 PnpLockdown = 1
 
 [SourceDisksNames]
 1 = %ManufacturerName%
 
 [SourceDisksFiles]
-WinQcomWcn7850.sys = 1
+QcomWcn7850.sys = 1
 
 [DestinationDirs]
 DefaultDestDir = 13
@@ -20,25 +20,24 @@ DefaultDestDir = 13
 %ManufacturerName% = Standard,NTARM64
 
 [Standard.NTARM64]
-%DeviceDesc% = WinQcomWcn7850_Inst, ACPI\QCOM7850
-%DeviceDesc% = WinQcomWcn7850_Inst, PCI\VEN_17CB&DEV_1107
+%DeviceDesc% = QcomWcn7850_Inst, ACPI\QCOM7850
 
-[WinQcomWcn7850_Inst.NT]
-CopyFiles = WinQcomWcn7850_Copy
+[QcomWcn7850_Inst.NT]
+CopyFiles = QcomWcn7850_Copy
 
-[WinQcomWcn7850_Copy]
-WinQcomWcn7850.sys
+[QcomWcn7850_Copy]
+QcomWcn7850.sys
 
-[WinQcomWcn7850_Inst.NT.Services]
-AddService = WinQcomWcn7850, 0x00000002, WinQcomWcn7850_Service
+[QcomWcn7850_Inst.NT.Services]
+AddService = QcomWcn7850, 0x00000002, QcomWcn7850_Service
 
-[WinQcomWcn7850_Service]
+[QcomWcn7850_Service]
 DisplayName    = %DeviceDesc%
 ServiceType    = 1
 StartType      = 3
 ErrorControl   = 1
-ServiceBinary  = %13%\WinQcomWcn7850.sys
+ServiceBinary  = %13%\QcomWcn7850.sys
 
 [Strings]
-ManufacturerName = "WinSheng"
+ManufacturerName = "Sheng"
 DeviceDesc       = "Qualcomm WCN7850 PCIe Wi-Fi 6E & Bluetooth 5.3"
