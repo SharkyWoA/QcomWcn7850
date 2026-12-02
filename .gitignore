@@ -10,3 +10,5 @@ tools/build/
 *.exe
 
 build_its*/
+
+out_bt/

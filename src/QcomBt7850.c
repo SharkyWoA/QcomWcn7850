@@ -169,6 +169,48 @@ typedef struct __attribute__((aligned(8))) _KEVENT {
     ULONGLONG Opaque[4];
 } KEVENT, *PKEVENT;
 
+typedef PVOID PKINTERRUPT;
+typedef struct _KDPC KDPC, *PKDPC;
+typedef BOOLEAN (*PKSERVICE_ROUTINE)(PKINTERRUPT Interrupt, PVOID ServiceContext);
+typedef VOID    (*PKDEFERRED_ROUTINE)(PKDPC Dpc, PVOID DeferredContext, PVOID SystemArgument1, PVOID SystemArgument2);
+
+struct _KDPC {
+    ULONG     TargetInfoAsUlong;
+    ULONG     Pad0;
+    PVOID     DpcListNext;
+    ULONG_PTR ProcessorHistory;
+    PKDEFERRED_ROUTINE DeferredRoutine;
+    PVOID     DeferredContext;
+    PVOID     SystemArgument1;
+    PVOID     SystemArgument2;
+    PVOID     DpcData;
+};
+
+#define CONNECT_LINE_BASED 2U
+typedef struct _IO_CONNECT_INTERRUPT_PARAMETERS {
+    ULONG Version;
+    union {
+        struct {
+            struct _DEVICE_OBJECT *PhysicalDeviceObject;
+            PKINTERRUPT      *InterruptObject;
+            PKSERVICE_ROUTINE ServiceRoutine;
+            PVOID             ServiceContext;
+            KSPIN_LOCK       *SpinLock;
+            KIRQL             SynchronizeIrql;
+            BOOLEAN           FloatingSave;
+        } LineBased;
+        ULONGLONG Pad[10];
+    };
+} IO_CONNECT_INTERRUPT_PARAMETERS, *PIO_CONNECT_INTERRUPT_PARAMETERS;
+
+typedef struct _IO_DISCONNECT_INTERRUPT_PARAMETERS {
+    ULONG Version;
+    union {
+        PVOID       Generic;
+        PKINTERRUPT InterruptObject;
+    } ConnectionContext;
+} IO_DISCONNECT_INTERRUPT_PARAMETERS, *PIO_DISCONNECT_INTERRUPT_PARAMETERS;
+
 typedef struct __attribute__((aligned(8))) _IO_REMOVE_LOCK {
     ULONGLONG Opaque[4];
 } IO_REMOVE_LOCK, *PIO_REMOVE_LOCK;
@@ -306,6 +348,12 @@ __declspec(dllimport) NTSTATUS PsTerminateSystemThread(NTSTATUS ExitStatus);
 __declspec(dllimport) NTSTATUS ObReferenceObjectByHandle(HANDLE Handle, ULONG DesiredAccess, PVOID ObjectType, CHAR AccessMode, PVOID *Object, PVOID HandleInfo);
 __declspec(dllimport) VOID     ObfDereferenceObject(PVOID Object);
 __declspec(dllimport) NTSTATUS KeWaitForSingleObject(PVOID Object, ULONG WaitReason, CHAR WaitMode, BOOLEAN Alertable, PLARGE_INTEGER Timeout);
+__declspec(dllimport) NTSTATUS KeWaitForMultipleObjects(ULONG Count, PVOID Object[], ULONG WaitType, ULONG WaitReason, CHAR WaitMode, BOOLEAN Alertable, PLARGE_INTEGER Timeout, PVOID WaitBlockArray);
+__declspec(dllimport) NTSTATUS IoConnectInterruptEx(PIO_CONNECT_INTERRUPT_PARAMETERS Parameters);
+__declspec(dllimport) VOID     IoDisconnectInterruptEx(PIO_DISCONNECT_INTERRUPT_PARAMETERS Parameters);
+__declspec(dllimport) VOID     KeInitializeDpc(PKDPC Dpc, PKDEFERRED_ROUTINE DeferredRoutine, PVOID DeferredContext);
+__declspec(dllimport) BOOLEAN  KeInsertQueueDpc(PKDPC Dpc, PVOID SystemArgument1, PVOID SystemArgument2);
+__declspec(dllimport) VOID     KeFlushQueuedDpcs(VOID);
 __declspec(dllimport) NTSTATUS KeDelayExecutionThread(CHAR WaitMode, BOOLEAN Alertable, PLARGE_INTEGER Interval);
 __declspec(dllimport) VOID     KeStallExecutionProcessor(ULONG MicroSeconds);
 __declspec(dllimport) VOID     KeInitializeSpinLock(KSPIN_LOCK *SpinLock);
@@ -649,8 +697,12 @@ typedef struct _QCOMBT7850_EXT {
     HCI_PKT_RING      AclRing;
 
     KEVENT            TxEvent;
+    KEVENT            RxEvent;
     KEVENT            StopEvent;
     KEVENT            UartTxMutex;  /* SynchronizationEvent serializing UART TX */
+    PKINTERRUPT       IrqObj;
+    KDPC              RxDpc;
+    uint32_t          IrqCount;
     PVOID             TxThreadObj;
     PVOID             RxThreadObj;
 
@@ -952,12 +1004,12 @@ static void EnsureQca6490SharedRails(void) {
             uint32_t a = CmdDbLookup(db, clkNames[i]);
             if (a != 0U) (void)RpmhWriteTcs0(rsc, a + 0x4U, 1U);
         }
-        VoteRailNpm(db, rsc, "smpg5",  850U);
+        VoteRailNpm(db, rsc, "smpg5", 1000U);
         VoteRailNpm(db, rsc, "ldob15", 1800U);
-        VoteRailNpm(db, rsc, "smpg2",  850U);
+        VoteRailNpm(db, rsc, "smpg2",  980U);
         VoteRailNpm(db, rsc, "smpe4",  950U);
-        VoteRailNpm(db, rsc, "smpg4",  1300U);
-        VoteRailNpm(db, rsc, "smpg6",  1860U);
+        VoteRailNpm(db, rsc, "smpg4", 1350U);
+        VoteRailNpm(db, rsc, "smpg6", 1900U);
         SleepMs(10U);
         LogStr("  QCA6490 VRM rails voted\r\n");
     }
@@ -1776,10 +1828,39 @@ static VOID ProcessRxByte(PQCOMBT7850_EXT ext, uint8_t ch) {
     }
 }
 
+static VOID QcomBtRxDpc(PKDPC Dpc, PVOID DeferredContext, PVOID Arg1, PVOID Arg2) {
+    PQCOMBT7850_EXT ext = (PQCOMBT7850_EXT)DeferredContext;
+    (void)Dpc; (void)Arg1; (void)Arg2;
+    if (ext) {
+        KeSetEvent(&ext->RxEvent, IO_NO_INCREMENT, FALSE);
+    }
+}
+
+static BOOLEAN QcomBtRxIsr(PKINTERRUPT Interrupt, PVOID ServiceContext) {
+    PQCOMBT7850_EXT ext = (PQCOMBT7850_EXT)ServiceContext;
+    (void)Interrupt;
+    if (!ext || !ext->Se || ext->Stopping) return FALSE;
+    uint32_t sIrq = Rd32(ext->Se, SE_GENI_S_IRQ_STATUS);
+    if (sIrq == 0U) return FALSE;
+    /* Mask S_IRQ_EN at DIRQL so level-sensitive GIC SPI 461 (GSIV 0x1ED) de-asserts cleanly;
+     * QcomBtRxThread drains RX FIFO, clears S_IRQ_CLEAR, and re-enables S_IRQ_EN! */
+    Wr32(ext->Se, SE_GENI_S_IRQ_EN, 0U);
+    ext->IrqCount++;
+    KeInsertQueueDpc(&ext->RxDpc, NULL, NULL);
+    return TRUE;
+}
+
 static VOID QcomBtRxThread(PVOID ctx) {
     PQCOMBT7850_EXT ext = (PQCOMBT7850_EXT)ctx;
     volatile uint8_t *se = ext->Se;
     uint32_t idleSpin = 0;
+
+    /* Route GENI S_IRQ (RX_FIFO_WATERMARK | RX_FIFO_LAST) to GIC SPI 461 when IRQ connected */
+    if (ext->IrqObj) {
+        Wr32(se, SE_GENI_S_IRQ_CLEAR, 0xFFFFFFFFU);
+        Wr32(se, SE_GENI_S_IRQ_EN, 0x0C00003FU);
+        Wr32(se, SE_IRQ_EN, (1U << 3)); /* GENI_IRQ_S -> GIC */
+    }
 
     while (!ext->Stopping) {
         uint32_t sIrq = Rd32(se, SE_GENI_S_IRQ_STATUS);
@@ -1787,11 +1868,21 @@ static VOID QcomBtRxThread(PVOID ctx) {
         uint32_t wc = st & 0x01FFFFFFU;
         if (wc == 0U) {
             if (sIrq != 0U) Wr32(se, SE_GENI_S_IRQ_CLEAR, sIrq);
-            if (idleSpin > 0U) {
+            if (ext->IrqObj) {
+                /* Re-arm S_IRQ_EN after FIFO empty and sleep interrupt-driven (0% idle CPU!) */
+                Wr32(se, SE_GENI_S_IRQ_EN, 0x0C00003FU);
+                if ((Rd32(se, SE_GENI_RX_FIFO_STATUS) & 0x01FFFFFFU) != 0U) {
+                    continue;
+                }
+                PVOID objs[2] = { &ext->StopEvent, &ext->RxEvent };
+                LARGE_INTEGER to;
+                to.QuadPart = -1000000LL; /* 100 ms safety fallback */
+                (void)KeWaitForMultipleObjects(2U, objs, 1U /* WaitAny */, Executive, KernelMode, FALSE, &to, NULL);
+            } else if (idleSpin > 0U) {
                 idleSpin--;
                 KeStallExecutionProcessor(10U);
             } else {
-                SleepMs(1U);
+                SleepMs(2U);
             }
             continue;
         }
@@ -1810,6 +1901,10 @@ static VOID QcomBtRxThread(PVOID ctx) {
             rem -= n;
         }
         Wr32(se, SE_GENI_S_IRQ_CLEAR, 0xFFFFFFFFU);
+    }
+    if (ext->IrqObj) {
+        Wr32(se, SE_IRQ_EN, 0U);
+        Wr32(se, SE_GENI_S_IRQ_EN, 0U);
     }
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
@@ -2059,8 +2154,22 @@ static VOID DrainAndCancelQueue(PQCOMBT7850_EXT ext, IRP_QUEUE *q) {
 static VOID QcomBtStopHw(PQCOMBT7850_EXT ext) {
     ext->Stopping = 1;
     ext->HwReady = FALSE;
+    if (ext->Se) {
+        Wr32(ext->Se, SE_IRQ_EN, 0U);
+        Wr32(ext->Se, SE_GENI_S_IRQ_EN, 0U);
+    }
+    if (ext->IrqObj) {
+        IO_DISCONNECT_INTERRUPT_PARAMETERS dp;
+        MemZero(&dp, sizeof(dp));
+        dp.Version = CONNECT_LINE_BASED;
+        dp.ConnectionContext.InterruptObject = ext->IrqObj;
+        IoDisconnectInterruptEx(&dp);
+        ext->IrqObj = NULL;
+        KeFlushQueuedDpcs();
+    }
     KeSetEvent(&ext->StopEvent, IO_NO_INCREMENT, FALSE);
     KeSetEvent(&ext->TxEvent, IO_NO_INCREMENT, FALSE);
+    KeSetEvent(&ext->RxEvent, IO_NO_INCREMENT, FALSE);
 
     if (ext->TxThreadObj) {
         KeWaitForSingleObject(ext->TxThreadObj, Executive, KernelMode, FALSE, NULL);
@@ -2119,6 +2228,22 @@ static NTSTATUS QcomBtPnp(PDEVICE_OBJECT fdo, PIRP irp) {
             st = InitQca6490Hardware(ext);
             if (NT_SUCCESS(st)) {
                 ext->HwReady = TRUE;
+                /* Connect ACPI UART14 IRQ (BTH0 GSIV 0x1ED / GIC_SPI 461) for zero-polling RX */
+                {
+                    IO_CONNECT_INTERRUPT_PARAMETERS ip;
+                    MemZero(&ip, sizeof(ip));
+                    ip.Version = CONNECT_LINE_BASED;
+                    ip.LineBased.PhysicalDeviceObject = ext->Pdo;
+                    ip.LineBased.InterruptObject      = &ext->IrqObj;
+                    ip.LineBased.ServiceRoutine       = QcomBtRxIsr;
+                    ip.LineBased.ServiceContext       = ext;
+                    NTSTATUS ist = IoConnectInterruptEx(&ip);
+                    LogLock();
+                    LogStr("  UART14 IRQ connect st="); LogHex32((uint32_t)ist);
+                    LogStr(ext->IrqObj ? " (IRQ-driven RX)\r\n" : " (poll fallback)\r\n");
+                    FlushLogFile();
+                    LogUnlock();
+                }
                 NTSTATUS t1 = SpawnWorker(QcomBtTxThread, ext, &ext->TxThreadObj);
                 NTSTATUS t2 = SpawnWorker(QcomBtRxThread, ext, &ext->RxThreadObj);
                 if (!NT_SUCCESS(t1) || !NT_SUCCESS(t2)) {
@@ -2229,8 +2354,10 @@ static NTSTATUS QcomBtAddDevice(PDRIVER_OBJECT drv, PDEVICE_OBJECT pdo) {
     IoInitializeRemoveLockEx(&ext->RemoveLock, 0x33324254u, 0, 0, sizeof(IO_REMOVE_LOCK));
     KeInitializeSpinLock(&ext->IoLock);
     KeInitializeEvent(&ext->TxEvent,     SynchronizationEvent, FALSE);
+    KeInitializeEvent(&ext->RxEvent,     SynchronizationEvent, FALSE);
     KeInitializeEvent(&ext->StopEvent,   NotificationEvent,    FALSE);
     KeInitializeEvent(&ext->UartTxMutex, SynchronizationEvent, TRUE);
+    KeInitializeDpc(&ext->RxDpc, QcomBtRxDpc, ext);
 
     ext->LowerDevice = IoAttachDeviceToDeviceStack(fiDo, pdo);
     if (!ext->LowerDevice) {
