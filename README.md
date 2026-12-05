@@ -1,5 +1,8 @@
 # QcomWcn7850
 
+> [!CAUTION]
+> **分发声明：请勿将本项目及其发布文件发布或转载至酷安，严禁使用任何中国的网盘进行分发。**
+
 Qualcomm WCN7850 PCIe Wi-Fi 7 (6E) and UART14 Bluetooth 5.3 kernel drivers (`QcomWcn7850.inf`, `QcomBt7850.inf`, v2.1.0) for Windows 11 ARM64 on Xiaomi Pad 6S Pro (`sheng`).
 
 ## Contents
