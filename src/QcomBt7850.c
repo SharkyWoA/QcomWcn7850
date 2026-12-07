@@ -577,6 +577,10 @@ static inline PDRIVER_CANCEL IoSetCancelRoutine(PIRP Irp, PDRIVER_CANCEL fn) {
 /* ============================================================================
  * Bounded 64 KB Write-Through Logger + Static .bss Scratch Buffers
  * ============================================================================ */
+#ifndef BT_VERBOSE_LOG
+#define BT_VERBOSE_LOG 0
+#endif
+
 #define LOG_CAP 65536U
 static char     g_LogBuf[LOG_CAP];
 static uint32_t g_LogLen = 0;
@@ -1678,6 +1682,7 @@ static VOID QcomBtTxThread(PVOID ctx) {
                     LogStr("  [QUIRK] Write_LE_Host_Support(0x0C6D): Simultaneous_LE_Host 1->0\r\n");
                     LogUnlock();
                 }
+#if BT_VERBOSE_LOG
                 if (ext->LogTxCount < 80U) {
                     ext->LogTxCount++;
                     LogLock();
@@ -1690,6 +1695,7 @@ static VOID QcomBtTxThread(PVOID ctx) {
                     FlushLogFile();
                     LogUnlock();
                 }
+#endif
                 if (GeniTxRaw(ext, ext->TxScratch, 1U + dlen)) {
                     *outBytes = dlen;
                     st = STATUS_SUCCESS;
@@ -1713,6 +1719,7 @@ static VOID QcomBtTxThread(PVOID ctx) {
 }
 
 static VOID DeliverRxPacket(PQCOMBT7850_EXT ext, UCHAR pktType, const uint8_t *pkt, uint32_t pktLen) {
+#if BT_VERBOSE_LOG
     if (ext->LogRxCount < 80U) {
         ext->LogRxCount++;
         LogLock();
@@ -1727,6 +1734,7 @@ static VOID DeliverRxPacket(PQCOMBT7850_EXT ext, UCHAR pktType, const uint8_t *p
         FlushLogFile();
         LogUnlock();
     }
+#endif
 
     KIRQL oldIrql = KeAcquireSpinLockRaiseToDpc(&ext->IoLock);
     IRP_QUEUE *q = (pktType == HciPacketEvent) ? &ext->EvtQueue : &ext->AclQueue;
@@ -1929,6 +1937,7 @@ static NTSTATUS QcomBtDispatchIoctl(PDEVICE_OBJECT fdo, PIRP irp) {
     PVOID inBuf  = isl->Parameters.DeviceIoControl.Type3InputBuffer;
     PVOID outBuf = irp->UserBuffer;
 
+#if BT_VERBOSE_LOG
     if (ext->LogIoctlCount < 20U) {
         ext->LogIoctlCount++;
         LogLock();
@@ -1940,6 +1949,7 @@ static NTSTATUS QcomBtDispatchIoctl(PDEVICE_OBJECT fdo, PIRP irp) {
         FlushLogFile();
         LogUnlock();
     }
+#endif
 
     switch (code) {
     case IOCTL_BTHX_GET_VERSION: {
