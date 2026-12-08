@@ -32,6 +32,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include "QcomBtRxPolicy.h"
 
 /* ============================================================================
  * Minimal Verified Windows 11 ARM64 WDM + BTHX ABI Definitions
@@ -54,6 +55,7 @@ typedef const uint16_t *PCWSTR;
 
 #define NT_SUCCESS(s)                   ((NTSTATUS)(s) >= 0)
 #define STATUS_SUCCESS                  ((NTSTATUS)0x00000000L)
+#define STATUS_TIMEOUT                  ((NTSTATUS)0x00000102L)
 #define STATUS_PENDING                  ((NTSTATUS)0x00000103L)
 #define STATUS_MORE_PROCESSING_REQUIRED ((NTSTATUS)0xC0000016L)
 #define STATUS_UNSUCCESSFUL             ((NTSTATUS)0xC0000001L)
@@ -375,6 +377,15 @@ __declspec(dllimport) VOID     IoAcquireCancelSpinLock(KIRQL *Irql);
 __declspec(dllimport) VOID     IoReleaseCancelSpinLock(KIRQL Irql);
 __declspec(dllimport) NTSTATUS PoCallDriver(PDEVICE_OBJECT DeviceObject, PIRP Irp);
 __declspec(dllimport) VOID     PoStartNextPowerIrp(PIRP Irp);
+typedef struct _BT_GUID {
+    uint32_t Data1;
+    uint16_t Data2;
+    uint16_t Data3;
+    uint8_t  Data4[8];
+} BT_GUID;
+typedef NTSTATUS (*PBT_POWER_SETTING_CALLBACK)(const BT_GUID *SettingGuid, PVOID Value, ULONG ValueLength, PVOID Context);
+__declspec(dllimport) NTSTATUS PoRegisterPowerSettingCallback(PDEVICE_OBJECT DeviceObject, const BT_GUID *SettingGuid, PBT_POWER_SETTING_CALLBACK Callback, PVOID Context, PVOID *Handle);
+__declspec(dllimport) NTSTATUS PoUnregisterPowerSettingCallback(PVOID Handle);
 __declspec(dllimport) NTSTATUS ZwCreateFile(HANDLE *FileHandle, ULONG DesiredAccess, POBJECT_ATTRIBUTES ObjAttr, PIO_STATUS_BLOCK IoStatusBlock, PLARGE_INTEGER AllocSize, ULONG FileAttributes, ULONG ShareAccess, ULONG CreateDisposition, ULONG CreateOptions, PVOID EaBuffer, ULONG EaLength);
 __declspec(dllimport) NTSTATUS ZwReadFile(HANDLE FileHandle, HANDLE Event, PVOID ApcRoutine, PVOID ApcContext, PIO_STATUS_BLOCK IoStatusBlock, PVOID Buffer, ULONG Length, PLARGE_INTEGER ByteOffset, ULONG *Key);
 __declspec(dllimport) NTSTATUS ZwWriteFile(HANDLE FileHandle, HANDLE Event, PVOID ApcRoutine, PVOID ApcContext, PIO_STATUS_BLOCK IoStatusBlock, const void *Buffer, ULONG Length, PLARGE_INTEGER ByteOffset, ULONG *Key);
@@ -706,7 +717,12 @@ typedef struct _QCOMBT7850_EXT {
     KEVENT            UartTxMutex;  /* SynchronizationEvent serializing UART TX */
     PKINTERRUPT       IrqObj;
     KDPC              RxDpc;
-    uint32_t          IrqCount;
+    volatile uint32_t IrqCount;
+    volatile uint32_t FallbackRxCount;
+    volatile LONG     DisplayOff;
+    volatile LONG     LowPowerEpoch;
+    PVOID             DispPowerReg;
+    PVOID             LpePowerReg;
     PVOID             TxThreadObj;
     PVOID             RxThreadObj;
 
@@ -1853,9 +1869,38 @@ static BOOLEAN QcomBtRxIsr(PKINTERRUPT Interrupt, PVOID ServiceContext) {
     /* Mask S_IRQ_EN at DIRQL so level-sensitive GIC SPI 461 (GSIV 0x1ED) de-asserts cleanly;
      * QcomBtRxThread drains RX FIFO, clears S_IRQ_CLEAR, and re-enables S_IRQ_EN! */
     Wr32(ext->Se, SE_GENI_S_IRQ_EN, 0U);
-    ext->IrqCount++;
+    __atomic_fetch_add(&ext->IrqCount, 1U, __ATOMIC_RELEASE);
     KeInsertQueueDpc(&ext->RxDpc, NULL, NULL);
     return TRUE;
+}
+
+static const BT_GUID kBtGuidConsoleDisplayState = {
+    0x6fe69556U, 0x704aU, 0x47a0U, { 0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47 }
+};
+static const BT_GUID kBtGuidLowPowerEpoch = {
+    0x02796993U, 0x1047U, 0x4715U, { 0x9e, 0x80, 0x29, 0x16, 0x9e, 0x7a, 0x69, 0x8b }
+};
+
+static NTSTATUS QcomBtDispPowerCb(const BT_GUID *SettingGuid, PVOID Value, ULONG ValueLength, PVOID Context) {
+    (void)SettingGuid;
+    PQCOMBT7850_EXT ext = (PQCOMBT7850_EXT)Context;
+    if (!ext || !Value || ValueLength < sizeof(ULONG)) return STATUS_SUCCESS;
+    LONG off = (*(const ULONG *)Value == 0U) ? 1 : 0;
+    if (__atomic_exchange_n(&ext->DisplayOff, off, __ATOMIC_ACQ_REL) != off && off == 0) {
+        KeSetEvent(&ext->RxEvent, IO_NO_INCREMENT, FALSE);
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS QcomBtLpePowerCb(const BT_GUID *SettingGuid, PVOID Value, ULONG ValueLength, PVOID Context) {
+    (void)SettingGuid;
+    PQCOMBT7850_EXT ext = (PQCOMBT7850_EXT)Context;
+    if (!ext || !Value || ValueLength < sizeof(ULONG)) return STATUS_SUCCESS;
+    LONG lpe = (*(const ULONG *)Value != 0U) ? 1 : 0;
+    if (__atomic_exchange_n(&ext->LowPowerEpoch, lpe, __ATOMIC_ACQ_REL) != lpe && lpe == 0) {
+        KeSetEvent(&ext->RxEvent, IO_NO_INCREMENT, FALSE);
+    }
+    return STATUS_SUCCESS;
 }
 
 static VOID QcomBtRxThread(PVOID ctx) {
@@ -1883,9 +1928,19 @@ static VOID QcomBtRxThread(PVOID ctx) {
                     continue;
                 }
                 PVOID objs[2] = { &ext->StopEvent, &ext->RxEvent };
+                uint32_t waitMs = qcombt_rx_fallback_timeout_ms(
+                    1,
+                    __atomic_load_n(&ext->IrqCount, __ATOMIC_ACQUIRE),
+                    __atomic_load_n(&ext->FallbackRxCount, __ATOMIC_ACQUIRE),
+                    __atomic_load_n(&ext->DisplayOff, __ATOMIC_ACQUIRE) ? 1 : 0,
+                    __atomic_load_n(&ext->LowPowerEpoch, __ATOMIC_ACQUIRE) ? 1 : 0);
                 LARGE_INTEGER to;
-                to.QuadPart = -1000000LL; /* 100 ms safety fallback */
-                (void)KeWaitForMultipleObjects(2U, objs, 1U /* WaitAny */, Executive, KernelMode, FALSE, &to, NULL);
+                to.QuadPart = -(LONGLONG)waitMs * 10000LL;
+                NTSTATUS wst = KeWaitForMultipleObjects(2U, objs, 1U /* WaitAny */, Executive, KernelMode, FALSE, &to, NULL);
+                if (wst == STATUS_TIMEOUT &&
+                    (Rd32(se, SE_GENI_RX_FIFO_STATUS) & 0x01FFFFFFU) != 0U) {
+                    __atomic_fetch_add(&ext->FallbackRxCount, 1U, __ATOMIC_RELAXED);
+                }
             } else if (idleSpin > 0U) {
                 idleSpin--;
                 KeStallExecutionProcessor(10U);
@@ -2164,6 +2219,14 @@ static VOID DrainAndCancelQueue(PQCOMBT7850_EXT ext, IRP_QUEUE *q) {
 static VOID QcomBtStopHw(PQCOMBT7850_EXT ext) {
     ext->Stopping = 1;
     ext->HwReady = FALSE;
+    if (ext->DispPowerReg) {
+        (void)PoUnregisterPowerSettingCallback(ext->DispPowerReg);
+        ext->DispPowerReg = NULL;
+    }
+    if (ext->LpePowerReg) {
+        (void)PoUnregisterPowerSettingCallback(ext->LpePowerReg);
+        ext->LpePowerReg = NULL;
+    }
     if (ext->Se) {
         Wr32(ext->Se, SE_IRQ_EN, 0U);
         Wr32(ext->Se, SE_GENI_S_IRQ_EN, 0U);
@@ -2250,10 +2313,14 @@ static NTSTATUS QcomBtPnp(PDEVICE_OBJECT fdo, PIRP irp) {
                     NTSTATUS ist = IoConnectInterruptEx(&ip);
                     LogLock();
                     LogStr("  UART14 IRQ connect st="); LogHex32((uint32_t)ist);
-                    LogStr(ext->IrqObj ? " (IRQ-driven RX)\r\n" : " (poll fallback)\r\n");
+                    LogStr(ext->IrqObj ? " (IRQ-driven RX, 5s/30s adaptive watchdog)\r\n" : " (poll fallback)\r\n");
                     FlushLogFile();
                     LogUnlock();
                 }
+                (void)PoRegisterPowerSettingCallback(NULL, &kBtGuidConsoleDisplayState,
+                                                     QcomBtDispPowerCb, ext, &ext->DispPowerReg);
+                (void)PoRegisterPowerSettingCallback(NULL, &kBtGuidLowPowerEpoch,
+                                                     QcomBtLpePowerCb, ext, &ext->LpePowerReg);
                 NTSTATUS t1 = SpawnWorker(QcomBtTxThread, ext, &ext->TxThreadObj);
                 NTSTATUS t2 = SpawnWorker(QcomBtRxThread, ext, &ext->RxThreadObj);
                 if (!NT_SUCCESS(t1) || !NT_SUCCESS(t2)) {
@@ -2405,7 +2472,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
     }
     KeInitializeEvent(&g_LogMutex, SynchronizationEvent, TRUE);
     LogLock();
-    LogStr("=== QcomBt7850.sys v1.0.0.6 (ARM64 WDM BTHX LowerFilter) DriverEntry ===\r\n");
+    LogStr("=== QcomBt7850.sys v2.1.2.0 (ARM64 WDM BTHX LowerFilter, Power-Opt Adaptive RX Watchdog) DriverEntry ===\r\n");
     FlushLogFile();
     LogUnlock();
 
