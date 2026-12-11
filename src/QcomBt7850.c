@@ -1726,10 +1726,9 @@ static VOID QcomBtTxThread(PVOID ctx) {
         }
 
         if (ext->Stopping) break;
-        /* Wait on TxEvent (synchronization event) for 50ms or StopEvent */
-        LARGE_INTEGER to;
-        to.QuadPart = -500000LL;
-        (void)KeWaitForSingleObject(&ext->TxEvent, Executive, KernelMode, FALSE, &to);
+        /* Event-driven TX wait (0 Hz idle polling): woken by IOCTL_BTHX_WRITE_HCI or StopEvent */
+        PVOID txWaits[2] = { &ext->StopEvent, &ext->TxEvent };
+        (void)KeWaitForMultipleObjects(2U, txWaits, 1U /* WaitAny */, Executive, KernelMode, FALSE, NULL, NULL);
     }
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
@@ -1878,7 +1877,7 @@ static const BT_GUID kBtGuidConsoleDisplayState = {
     0x6fe69556U, 0x704aU, 0x47a0U, { 0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47 }
 };
 static const BT_GUID kBtGuidLowPowerEpoch = {
-    0x02796993U, 0x1047U, 0x4715U, { 0x9e, 0x80, 0x29, 0x16, 0x9e, 0x7a, 0x69, 0x8b }
+    0x81cd32e0U, 0x7833U, 0x44f3U, { 0x87, 0x37, 0x70, 0x81, 0xf3, 0x8d, 0x1f, 0x70 }
 };
 
 static NTSTATUS QcomBtDispPowerCb(const BT_GUID *SettingGuid, PVOID Value, ULONG ValueLength, PVOID Context) {
