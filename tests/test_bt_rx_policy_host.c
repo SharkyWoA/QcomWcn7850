@@ -27,6 +27,16 @@ int main(void) {
     assert(qcombt_rx_fallback_timeout_ms(1, 10U, 1U, 0, 0) == 100U);
     assert(qcombt_rx_fallback_timeout_ms(1, 10U, 1U, 1, 1) == 100U);
 
-    printf("PASS: test_bt_rx_policy_host (all 10 assertions passed)\n");
+    /* 6. TX watermark & RX RFR watermark invariants */
+    assert(qcombt_tx_watermark_words(48U) == 24U);
+    assert(qcombt_tx_watermark_words(16U) == 8U);
+    assert(qcombt_tx_watermark_words(8U) == 4U);
+    assert(qcombt_tx_watermark_words(4U) == 2U);
+    assert(qcombt_rx_rfr_watermark_words(48U) == 40U);
+    assert(qcombt_rx_rfr_watermark_words(16U) == 8U);
+    assert(qcombt_rx_rfr_watermark_words(8U) == 6U);
+    assert(qcombt_rx_rfr_watermark_words(4U) == 2U);
+
+    printf("PASS: test_bt_rx_policy_host (all 18 assertions passed)\n");
     return 0;
 }

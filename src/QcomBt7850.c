@@ -98,10 +98,13 @@ typedef const uint16_t *PCWSTR;
 #define DO_DEVICE_INITIALIZING          0x00000080u
 #define DO_POWER_PAGABLE                0x00002000u
 #define IO_NO_INCREMENT                 0
+#define IO_SERIAL_INCREMENT             2
+#define LOW_REALTIME_PRIORITY           16
 
 #define MmNonCached                     0u
 #define KernelMode                      0
 #define Executive                       0
+#define WaitAny                         1U
 #define NotificationEvent               0
 #define SynchronizationEvent            1
 
@@ -363,6 +366,8 @@ __declspec(dllimport) KIRQL    KeAcquireSpinLockRaiseToDpc(KSPIN_LOCK *SpinLock)
 __declspec(dllimport) VOID     KeReleaseSpinLock(KSPIN_LOCK *SpinLock, KIRQL NewIrql);
 __declspec(dllimport) VOID     KeInitializeEvent(PKEVENT Event, ULONG Type, BOOLEAN State);
 __declspec(dllimport) LONG     KeSetEvent(PKEVENT Event, LONG Increment, BOOLEAN Wait);
+__declspec(dllimport) PVOID    KeGetCurrentThread(VOID);
+__declspec(dllimport) LONG     KeSetPriorityThread(PVOID Thread, LONG Priority);
 __declspec(dllimport) NTSTATUS IoCreateDevice(PDRIVER_OBJECT DriverObject, ULONG DeviceExtensionSize, PUNICODE_STRING DeviceName, ULONG DeviceType, ULONG DeviceCharacteristics, BOOLEAN Exclusive, PDEVICE_OBJECT *DeviceObject);
 __declspec(dllimport) VOID     IoDeleteDevice(PDEVICE_OBJECT DeviceObject);
 __declspec(dllimport) PDEVICE_OBJECT IoAttachDeviceToDeviceStack(PDEVICE_OBJECT SourceDevice, PDEVICE_OBJECT TargetDevice);
@@ -533,6 +538,7 @@ static inline PDRIVER_CANCEL IoSetCancelRoutine(PIRP Irp, PDRIVER_CANCEL fn) {
 #define SE_GENI_RX_FIFOn        0x780U
 #define SE_GENI_TX_FIFO_STATUS  0x800U
 #define SE_GENI_RX_FIFO_STATUS  0x804U
+#define SE_GENI_TX_WATERMARK_REG 0x80CU
 #define SE_GENI_RX_WATERMARK    0x810U
 #define SE_GENI_RX_RFR_WM       0x814U
 #define SE_GENI_IOS             0x908U
@@ -554,8 +560,14 @@ static inline PDRIVER_CANCEL IoSetCancelRoutine(PIRP Irp, PDRIVER_CANCEL fn) {
 #define M_CMD_DONE_EN           (1U << 0)
 #define M_CMD_CANCEL_EN         (1U << 4)
 #define M_CMD_ABORT_EN          (1U << 5)
+#define M_TX_FIFO_WATERMARK_EN  (1U << 30)
+#define M_TX_IRQ_WAIT_MASK      (M_TX_FIFO_WATERMARK_EN | M_CMD_DONE_EN | M_CMD_CANCEL_EN | M_CMD_ABORT_EN)
+#define M_TX_IRQ_DONE_MASK      (M_CMD_DONE_EN | M_CMD_CANCEL_EN | M_CMD_ABORT_EN)
 #define S_CMD_CANCEL_EN         (1U << 4)
 #define S_CMD_ABORT_EN          (1U << 5)
+#define S_RX_IRQ_ENABLE_MASK    0x0C00003FU
+#define GENI_M_IRQ_EN           (1U << 2)
+#define GENI_S_IRQ_EN           (1U << 3)
 #define UART_CTS_MASK           (1U << 1)
 #define UART_MANUAL_RFR_EN      (1U << 31)
 #define UART_RFR_NOT_READY      (1U << 1)
@@ -699,6 +711,7 @@ typedef struct _QCOMBT7850_EXT {
     volatile uint8_t *QupWrap;
     volatile uint8_t *Se;
     uint32_t          TxDepth;
+    uint32_t          TxWm;
     uint32_t          QupVer;
 
     BOOLEAN           HwReady;
@@ -712,11 +725,15 @@ typedef struct _QCOMBT7850_EXT {
     HCI_PKT_RING      AclRing;
 
     KEVENT            TxEvent;
+    KEVENT            TxIrqEvent;
     KEVENT            RxEvent;
     KEVENT            StopEvent;
     KEVENT            UartTxMutex;  /* SynchronizationEvent serializing UART TX */
     PKINTERRUPT       IrqObj;
+    KDPC              TxDpc;
     KDPC              RxDpc;
+    volatile uint32_t TxIrqCount;
+    volatile uint32_t TxAbortCount;
     volatile uint32_t IrqCount;
     volatile uint32_t FallbackRxCount;
     volatile LONG     DisplayOff;
@@ -1131,7 +1148,8 @@ static void GeniStopRx(volatile uint8_t *se) {
 static void GeniStopTx(volatile uint8_t *se) {
     if ((Rd32(se, SE_GENI_STATUS) & M_GENI_CMD_ACTIVE) == 0U) return;
     Wr32(se, SE_GENI_M_CMD_CTRL_REG, M_GENI_CMD_CANCEL);
-    if (!PollMaskUs(se, SE_GENI_M_IRQ_STATUS, M_CMD_CANCEL_EN, M_CMD_CANCEL_EN, 5000U)) {
+    if (!PollMaskUs(se, SE_GENI_M_IRQ_STATUS, M_CMD_CANCEL_EN, M_CMD_CANCEL_EN, 5000U) &&
+        (Rd32(se, SE_GENI_STATUS) & M_GENI_CMD_ACTIVE) != 0U) {
         Wr32(se, SE_GENI_M_CMD_CTRL_REG, M_GENI_CMD_ABORT);
         (void)PollMaskUs(se, SE_GENI_M_IRQ_STATUS, M_CMD_ABORT_EN, M_CMD_ABORT_EN, 5000U);
     }
@@ -1151,12 +1169,132 @@ static BOOLEAN GeniWaitTxFifoSpace(volatile uint8_t *se, uint32_t txDepth, uint3
     return ((Rd32(se, SE_GENI_TX_FIFO_STATUS) & 0x0FFFFFFFU) < limit) ? TRUE : FALSE;
 }
 
+static BOOLEAN GeniTxRawIrq(PQCOMBT7850_EXT ext, const uint8_t *pkt, uint32_t len) {
+    volatile uint8_t *se = ext->Se;
+    uint32_t limit = (ext->TxDepth > 4U) ? (ext->TxDepth - 2U) : 4U;
+
+    GeniStopTx(se);
+    Wr32(se, SE_GENI_M_IRQ_EN, 0U);
+    Wr32(se, SE_GENI_M_IRQ_CLEAR, 0xFFFFFFFFU);
+    Wr32(se, SE_GENI_TX_WATERMARK_REG, ext->TxWm);
+    /* Hardware CTS (SE_UART_TX_TRANS_CFG == 0) automatically paces shifting out of TX FIFO;
+     * do NOT SleepMs(1) before UART_START_TX, which caused 15.6 ms OS-tick stalls on A2DP AAC. */
+    Wr32(se, SE_UART_TX_TRANS_LEN, len);
+    Wr32(se, SE_GENI_M_CMD0, UART_START_TX);
+
+    uint32_t offset = 0;
+    uint32_t waitGuard = 0;
+    while (offset < len) {
+        uint32_t used = Rd32(se, SE_GENI_TX_FIFO_STATUS) & 0x0FFFFFFFU;
+        while (offset < len && used < limit) {
+            uint32_t w = 0;
+            for (uint32_t b = 0; b < 4U && (offset + b) < len; b++) {
+                w |= ((uint32_t)pkt[offset + b]) << (b * 8U);
+            }
+            Wr32(se, SE_GENI_TX_FIFOn, w);
+            offset += 4U;
+            used++;
+        }
+        if (offset >= len) break;
+
+        /* Drain any stale TxIrqEvent before arming M_TX_FIFO_WATERMARK_EN */
+        LARGE_INTEGER zeroTo;
+        zeroTo.QuadPart = 0;
+        (void)KeWaitForSingleObject(&ext->TxIrqEvent, Executive, KernelMode, FALSE, &zeroTo);
+        Wr32(se, SE_GENI_M_IRQ_CLEAR, M_TX_FIFO_WATERMARK_EN);
+        Wr32(se, SE_GENI_M_IRQ_EN, M_TX_IRQ_WAIT_MASK);
+        if ((Rd32(se, SE_GENI_TX_FIFO_STATUS) & 0x0FFFFFFFU) <= ext->TxWm) {
+            Wr32(se, SE_GENI_M_IRQ_EN, 0U);
+            continue;
+        }
+        if (ext->Stopping || ++waitGuard > 256U) {
+            Wr32(se, SE_GENI_M_IRQ_EN, 0U);
+            GeniStopTx(se);
+            __atomic_fetch_add(&ext->TxAbortCount, 1U, __ATOMIC_RELAXED);
+            return FALSE;
+        }
+
+        PVOID waits[2] = { &ext->StopEvent, &ext->TxIrqEvent };
+        LARGE_INTEGER to;
+        to.QuadPart = -500LL * 10000LL; /* 500 ms safety timeout */
+        NTSTATUS wst = KeWaitForMultipleObjects(2U, waits, WaitAny, Executive, KernelMode, FALSE, &to, NULL);
+        Wr32(se, SE_GENI_M_IRQ_EN, 0U);
+        if (ext->Stopping || (wst == STATUS_TIMEOUT && (Rd32(se, SE_GENI_TX_FIFO_STATUS) & 0x0FFFFFFFU) >= limit)) {
+            GeniStopTx(se);
+            __atomic_fetch_add(&ext->TxAbortCount, 1U, __ATOMIC_RELAXED);
+            return FALSE;
+        }
+    }
+
+    /* All bytes are now queued in hardware TX FIFO; wait interrupt-driven for M_CMD_DONE. */
+    BOOLEAN done = FALSE;
+    if ((Rd32(se, SE_GENI_M_IRQ_STATUS) & M_CMD_DONE_EN) != 0U ||
+        (Rd32(se, SE_GENI_STATUS) & M_GENI_CMD_ACTIVE) == 0U) {
+        done = TRUE;
+    } else {
+        /* Short HCI commands (<= 16 B = 50 us @ 3.2 Mbps): brief 60 us micro-poll avoids wakeup overhead */
+        if (len <= 16U) {
+            for (uint32_t i = 0; i < 12U; i++) {
+                if ((Rd32(se, SE_GENI_M_IRQ_STATUS) & M_CMD_DONE_EN) != 0U ||
+                    (Rd32(se, SE_GENI_STATUS) & M_GENI_CMD_ACTIVE) == 0U) {
+                    done = TRUE;
+                    break;
+                }
+                KeStallExecutionProcessor(5U);
+            }
+        }
+        if (!done) {
+            LARGE_INTEGER zeroTo;
+            zeroTo.QuadPart = 0;
+            (void)KeWaitForSingleObject(&ext->TxIrqEvent, Executive, KernelMode, FALSE, &zeroTo);
+            for (uint32_t tries = 0; tries < 8U && !ext->Stopping; tries++) {
+                Wr32(se, SE_GENI_M_IRQ_EN, M_TX_IRQ_DONE_MASK);
+                uint32_t mSt = Rd32(se, SE_GENI_M_IRQ_STATUS);
+                if ((mSt & M_CMD_DONE_EN) != 0U || (Rd32(se, SE_GENI_STATUS) & M_GENI_CMD_ACTIVE) == 0U) {
+                    done = TRUE;
+                    break;
+                }
+                if ((mSt & (M_CMD_CANCEL_EN | M_CMD_ABORT_EN)) != 0U) {
+                    break;
+                }
+                PVOID waits[2] = { &ext->StopEvent, &ext->TxIrqEvent };
+                LARGE_INTEGER to;
+                to.QuadPart = -1000LL * 10000LL; /* 1000 ms safety timeout */
+                NTSTATUS wst = KeWaitForMultipleObjects(2U, waits, WaitAny, Executive, KernelMode, FALSE, &to, NULL);
+                mSt = Rd32(se, SE_GENI_M_IRQ_STATUS);
+                if ((mSt & M_CMD_DONE_EN) != 0U || (Rd32(se, SE_GENI_STATUS) & M_GENI_CMD_ACTIVE) == 0U) {
+                    done = TRUE;
+                    break;
+                }
+                if ((mSt & (M_CMD_CANCEL_EN | M_CMD_ABORT_EN)) != 0U || wst == STATUS_TIMEOUT) {
+                    break;
+                }
+            }
+            Wr32(se, SE_GENI_M_IRQ_EN, 0U);
+        }
+    }
+
+    if (!done) {
+        GeniStopTx(se);
+        __atomic_fetch_add(&ext->TxAbortCount, 1U, __ATOMIC_RELAXED);
+        return FALSE;
+    }
+    Wr32(se, SE_GENI_M_IRQ_CLEAR, 0xFFFFFFFFU);
+    return TRUE;
+}
+
 static BOOLEAN GeniTxRaw(PQCOMBT7850_EXT ext, const uint8_t *pkt, uint32_t len) {
     volatile uint8_t *se = ext->Se;
     if (!se || len == 0U) return FALSE;
 
     KeWaitForSingleObject(&ext->UartTxMutex, Executive, KernelMode, FALSE, NULL);
-    /* Wait for CTS_IN == 0 up to 200ms */
+    if (ext->IrqObj) {
+        BOOLEAN ok = GeniTxRawIrq(ext, pkt, len);
+        KeSetEvent(&ext->UartTxMutex, IO_NO_INCREMENT, FALSE);
+        return ok;
+    }
+
+    /* Boot / poll-fallback path (before GIC IRQ is connected): wait for CTS_IN == 0 up to 200ms */
     for (uint32_t w = 0; w < 200U; w++) {
         if ((Rd32(se, SE_GENI_IOS) & 2U) == 0U) break;
         if (w < 20U) KeStallExecutionProcessor(50U); else SleepMs(1U);
@@ -1392,7 +1530,8 @@ static NTSTATUS InitQca6490Hardware(PQCOMBT7850_EXT ext) {
     uint32_t rxDepth = (ext->QupVer >= QUP_SE_VERSION_2_5) ? ((hw1 >> 16) & 0xFFU) : ((hw1 >> 16) & 0x3FU);
     if (ext->TxDepth < 8U || ext->TxDepth > 256U) ext->TxDepth = 48U;
     if (rxDepth < 8U || rxDepth > 256U) rxDepth = 48U;
-    uint32_t rfrWm = (rxDepth > 4U) ? (rxDepth - 2U) : 2U;
+    ext->TxWm = qcombt_tx_watermark_words(ext->TxDepth);
+    uint32_t rfrWm = qcombt_rx_rfr_watermark_words(rxDepth);
 
     if (proto != GENI_SE_UART || (ifDis & 1U) != 0U) {
         LogStr("[ERR] SE14 not UART or FIFO disabled proto="); LogU32(proto); LogStr("\r\n");
@@ -1426,6 +1565,7 @@ static NTSTATUS InitQca6490Hardware(PQCOMBT7850_EXT ext) {
     Wr32(se, SE_GENI_RX_PACKING_CFG0, PACKING_4X8_LSB_CFG0);
     Wr32(se, SE_GENI_RX_PACKING_CFG1, PACKING_4X8_LSB_CFG1);
     Wr32(se, SE_GENI_BYTE_GRAN, 0U);
+    Wr32(se, SE_GENI_TX_WATERMARK_REG, ext->TxWm);
     Wr32(se, SE_GENI_RX_WATERMARK, 2U);
     Wr32(se, SE_GENI_RX_RFR_WM, rfrWm);
     Wr32(se, SE_UART_MANUAL_RFR, 0U);
@@ -1538,18 +1678,38 @@ static NTSTATUS InitQca6490Hardware(PQCOMBT7850_EXT ext) {
         return STATUS_UNSUCCESSFUL;
     }
 
-    /* Post-download activation: QCA_DISABLE_LOGGING + HCI_Reset */
+    /* Post-download activation: QCA_DISABLE_LOGGING + HCI_Reset (drain any boot 0xFF debug bursts) */
     static const uint8_t kDisableLog[6] = { 0x01U, 0x17U, 0xFCU, 0x02U, 0x14U, 0x00U };
+    SleepMs(20U);
     GeniFlushAllRxBoot(se);
     (void)GeniTxRaw(ext, kDisableLog, sizeof(kDisableLog));
     (void)GeniRxHciEventBoot(ext, rx, sizeof(rx), 400U);
+    SleepMs(20U);
     GeniFlushAllRxBoot(se);
-    (void)GeniTxRaw(ext, kHciReset, sizeof(kHciReset));
-    rn = GeniRxHciEventBoot(ext, rx, sizeof(rx), 1500U);
+
+    BOOLEAN postResetOk = FALSE;
+    rn = 0U;
+    for (uint32_t attempt = 0; attempt < 4U && !postResetOk; attempt++) {
+        if (attempt > 0U) {
+            SleepMs(50U);
+            GeniFlushAllRxBoot(se);
+        }
+        (void)GeniTxRaw(ext, kHciReset, sizeof(kHciReset));
+        rn = GeniRxHciEventBoot(ext, rx, sizeof(rx), 1500U);
+        for (uint32_t k = 0; k + 7U <= rn; k++) {
+            if (rx[k] == 0x04U && rx[k + 1U] == 0x0EU && rx[k + 2U] >= 0x04U &&
+                rx[k + 4U] == 0x03U && rx[k + 5U] == 0x0CU && rx[k + 6U] == 0x00U) {
+                postResetOk = TRUE;
+                break;
+            }
+        }
+    }
     LogStr("  Post-DL HCI_Reset rx="); LogU32(rn);
-    if (rn >= 7U && rx[0] == 0x04U && rx[1] == 0x0EU && rx[6] == 0x00U) {
+    if (postResetOk) {
         LogStr(" -> BT 5.3 FW ACTIVE!\r\n");
     } else {
+        LogStr(" b=");
+        for (uint32_t k = 0; k < rn && k < 12U; k++) { LogHex8(rx[k]); }
         LogStr(" -> FAIL!\r\n");
         FlushLogFile();
         return STATUS_UNSUCCESSFUL;
@@ -1647,7 +1807,7 @@ static NTSTATUS CompleteReadIrpWithPacket(PIRP irp, UCHAR pktType, const uint8_t
     if (pktLen > 0U) MemCopy(outCtx->Data, pkt, pktLen);
     irp->IoStatus.Status = STATUS_SUCCESS;
     irp->IoStatus.Information = 5U + (ULONG_PTR)pktLen;
-    IofCompleteRequest(irp, IO_NO_INCREMENT);
+    IofCompleteRequest(irp, IO_SERIAL_INCREMENT);
     return STATUS_SUCCESS;
 }
 
@@ -1656,6 +1816,7 @@ static NTSTATUS CompleteReadIrpWithPacket(PIRP irp, UCHAR pktType, const uint8_t
  * ============================================================================ */
 static VOID QcomBtTxThread(PVOID ctx) {
     PQCOMBT7850_EXT ext = (PQCOMBT7850_EXT)ctx;
+    (void)KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);
 
     for (;;) {
         if (ext->Stopping) break;
@@ -1722,7 +1883,7 @@ static VOID QcomBtTxThread(PVOID ctx) {
             }
             irp->IoStatus.Status = st;
             irp->IoStatus.Information = info;
-            IofCompleteRequest(irp, IO_NO_INCREMENT);
+            IofCompleteRequest(irp, IO_SERIAL_INCREMENT);
         }
 
         if (ext->Stopping) break;
@@ -1851,11 +2012,19 @@ static VOID ProcessRxByte(PQCOMBT7850_EXT ext, uint8_t ch) {
     }
 }
 
+static VOID QcomBtTxDpc(PKDPC Dpc, PVOID DeferredContext, PVOID Arg1, PVOID Arg2) {
+    PQCOMBT7850_EXT ext = (PQCOMBT7850_EXT)DeferredContext;
+    (void)Dpc; (void)Arg1; (void)Arg2;
+    if (ext) {
+        KeSetEvent(&ext->TxIrqEvent, IO_SERIAL_INCREMENT, FALSE);
+    }
+}
+
 static VOID QcomBtRxDpc(PKDPC Dpc, PVOID DeferredContext, PVOID Arg1, PVOID Arg2) {
     PQCOMBT7850_EXT ext = (PQCOMBT7850_EXT)DeferredContext;
     (void)Dpc; (void)Arg1; (void)Arg2;
     if (ext) {
-        KeSetEvent(&ext->RxEvent, IO_NO_INCREMENT, FALSE);
+        KeSetEvent(&ext->RxEvent, IO_SERIAL_INCREMENT, FALSE);
     }
 }
 
@@ -1863,13 +2032,23 @@ static BOOLEAN QcomBtRxIsr(PKINTERRUPT Interrupt, PVOID ServiceContext) {
     PQCOMBT7850_EXT ext = (PQCOMBT7850_EXT)ServiceContext;
     (void)Interrupt;
     if (!ext || !ext->Se || ext->Stopping) return FALSE;
-    uint32_t sIrq = Rd32(ext->Se, SE_GENI_S_IRQ_STATUS);
-    if (sIrq == 0U) return FALSE;
-    /* Mask S_IRQ_EN at DIRQL so level-sensitive GIC SPI 461 (GSIV 0x1ED) de-asserts cleanly;
-     * QcomBtRxThread drains RX FIFO, clears S_IRQ_CLEAR, and re-enables S_IRQ_EN! */
-    Wr32(ext->Se, SE_GENI_S_IRQ_EN, 0U);
-    __atomic_fetch_add(&ext->IrqCount, 1U, __ATOMIC_RELEASE);
-    KeInsertQueueDpc(&ext->RxDpc, NULL, NULL);
+    uint32_t mEn  = Rd32(ext->Se, SE_GENI_M_IRQ_EN);
+    uint32_t mIrq = mEn ? (Rd32(ext->Se, SE_GENI_M_IRQ_STATUS) & mEn) : 0U;
+    uint32_t sEn  = Rd32(ext->Se, SE_GENI_S_IRQ_EN);
+    uint32_t sIrq = sEn ? (Rd32(ext->Se, SE_GENI_S_IRQ_STATUS) & sEn) : 0U;
+    if (mIrq == 0U && sIrq == 0U) return FALSE;
+    /* Mask only the firing sequencer(s) at DIRQL so level-sensitive GIC SPI 461 de-asserts cleanly
+     * while keeping TX (M_IRQ) and RX (S_IRQ) completely independent. */
+    if (mIrq != 0U) {
+        Wr32(ext->Se, SE_GENI_M_IRQ_EN, 0U);
+        __atomic_fetch_add(&ext->TxIrqCount, 1U, __ATOMIC_RELEASE);
+        KeInsertQueueDpc(&ext->TxDpc, NULL, NULL);
+    }
+    if (sIrq != 0U) {
+        Wr32(ext->Se, SE_GENI_S_IRQ_EN, 0U);
+        __atomic_fetch_add(&ext->IrqCount, 1U, __ATOMIC_RELEASE);
+        KeInsertQueueDpc(&ext->RxDpc, NULL, NULL);
+    }
     return TRUE;
 }
 
@@ -1906,12 +2085,13 @@ static VOID QcomBtRxThread(PVOID ctx) {
     PQCOMBT7850_EXT ext = (PQCOMBT7850_EXT)ctx;
     volatile uint8_t *se = ext->Se;
     uint32_t idleSpin = 0;
+    (void)KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);
 
-    /* Route GENI S_IRQ (RX_FIFO_WATERMARK | RX_FIFO_LAST) to GIC SPI 461 when IRQ connected */
+    /* Ensure GENI S_IRQ (RX) is armed when IRQ connected; SE_IRQ_EN already routes M+S to GIC */
     if (ext->IrqObj) {
         Wr32(se, SE_GENI_S_IRQ_CLEAR, 0xFFFFFFFFU);
-        Wr32(se, SE_GENI_S_IRQ_EN, 0x0C00003FU);
-        Wr32(se, SE_IRQ_EN, (1U << 3)); /* GENI_IRQ_S -> GIC */
+        Wr32(se, SE_GENI_S_IRQ_EN, S_RX_IRQ_ENABLE_MASK);
+        Wr32(se, SE_IRQ_EN, GENI_M_IRQ_EN | GENI_S_IRQ_EN);
     }
 
     while (!ext->Stopping) {
@@ -1966,6 +2146,7 @@ static VOID QcomBtRxThread(PVOID ctx) {
     }
     if (ext->IrqObj) {
         Wr32(se, SE_IRQ_EN, 0U);
+        Wr32(se, SE_GENI_M_IRQ_EN, 0U);
         Wr32(se, SE_GENI_S_IRQ_EN, 0U);
     }
     PsTerminateSystemThread(STATUS_SUCCESS);
@@ -2088,7 +2269,7 @@ static NTSTATUS QcomBtDispatchIoctl(PDEVICE_OBJECT fdo, PIRP irp) {
         }
         QueuePush(&ext->TxQueue, irp);
         KeReleaseSpinLock(&ext->IoLock, oldIrql);
-        KeSetEvent(&ext->TxEvent, IO_NO_INCREMENT, FALSE);
+        KeSetEvent(&ext->TxEvent, IO_SERIAL_INCREMENT, FALSE);
         IoReleaseRemoveLockEx(&ext->RemoveLock, irp, sizeof(IO_REMOVE_LOCK));
         return STATUS_PENDING;
     }
@@ -2228,6 +2409,7 @@ static VOID QcomBtStopHw(PQCOMBT7850_EXT ext) {
     }
     if (ext->Se) {
         Wr32(ext->Se, SE_IRQ_EN, 0U);
+        Wr32(ext->Se, SE_GENI_M_IRQ_EN, 0U);
         Wr32(ext->Se, SE_GENI_S_IRQ_EN, 0U);
     }
     if (ext->IrqObj) {
@@ -2241,6 +2423,7 @@ static VOID QcomBtStopHw(PQCOMBT7850_EXT ext) {
     }
     KeSetEvent(&ext->StopEvent, IO_NO_INCREMENT, FALSE);
     KeSetEvent(&ext->TxEvent, IO_NO_INCREMENT, FALSE);
+    KeSetEvent(&ext->TxIrqEvent, IO_NO_INCREMENT, FALSE);
     KeSetEvent(&ext->RxEvent, IO_NO_INCREMENT, FALSE);
 
     if (ext->TxThreadObj) {
@@ -2310,9 +2493,16 @@ static NTSTATUS QcomBtPnp(PDEVICE_OBJECT fdo, PIRP irp) {
                     ip.LineBased.ServiceRoutine       = QcomBtRxIsr;
                     ip.LineBased.ServiceContext       = ext;
                     NTSTATUS ist = IoConnectInterruptEx(&ip);
+                    if (ext->IrqObj) {
+                        Wr32(ext->Se, SE_GENI_M_IRQ_EN, 0U);
+                        Wr32(ext->Se, SE_GENI_M_IRQ_CLEAR, 0xFFFFFFFFU);
+                        Wr32(ext->Se, SE_GENI_S_IRQ_CLEAR, 0xFFFFFFFFU);
+                        Wr32(ext->Se, SE_GENI_S_IRQ_EN, S_RX_IRQ_ENABLE_MASK);
+                        Wr32(ext->Se, SE_IRQ_EN, GENI_M_IRQ_EN | GENI_S_IRQ_EN);
+                    }
                     LogLock();
                     LogStr("  UART14 IRQ connect st="); LogHex32((uint32_t)ist);
-                    LogStr(ext->IrqObj ? " (IRQ-driven RX, 5s/30s adaptive watchdog)\r\n" : " (poll fallback)\r\n");
+                    LogStr(ext->IrqObj ? " (IRQ-driven TX+RX, RT workers, 5s/30s adaptive watchdog)\r\n" : " (poll fallback)\r\n");
                     FlushLogFile();
                     LogUnlock();
                 }
@@ -2430,9 +2620,11 @@ static NTSTATUS QcomBtAddDevice(PDRIVER_OBJECT drv, PDEVICE_OBJECT pdo) {
     IoInitializeRemoveLockEx(&ext->RemoveLock, 0x33324254u, 0, 0, sizeof(IO_REMOVE_LOCK));
     KeInitializeSpinLock(&ext->IoLock);
     KeInitializeEvent(&ext->TxEvent,     SynchronizationEvent, FALSE);
+    KeInitializeEvent(&ext->TxIrqEvent,  SynchronizationEvent, FALSE);
     KeInitializeEvent(&ext->RxEvent,     SynchronizationEvent, FALSE);
     KeInitializeEvent(&ext->StopEvent,   NotificationEvent,    FALSE);
     KeInitializeEvent(&ext->UartTxMutex, SynchronizationEvent, TRUE);
+    KeInitializeDpc(&ext->TxDpc, QcomBtTxDpc, ext);
     KeInitializeDpc(&ext->RxDpc, QcomBtRxDpc, ext);
 
     ext->LowerDevice = IoAttachDeviceToDeviceStack(fiDo, pdo);
@@ -2471,7 +2663,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
     }
     KeInitializeEvent(&g_LogMutex, SynchronizationEvent, TRUE);
     LogLock();
-    LogStr("=== QcomBt7850.sys v2.1.2.0 (ARM64 WDM BTHX LowerFilter, Power-Opt Adaptive RX Watchdog) DriverEntry ===\r\n");
+    LogStr("=== QcomBt7850.sys v2.1.4.0 (ARM64 WDM BTHX LowerFilter, IRQ-Driven TX+RX, RT Workers) DriverEntry ===\r\n");
     FlushLogFile();
     LogUnlock();
 

@@ -39,6 +39,29 @@ static inline uint32_t qcombt_rx_fallback_timeout_ms(
     return 5000U;
 }
 
+static inline uint32_t qcombt_tx_watermark_words(uint32_t tx_depth)
+{
+    if (tx_depth >= 16U) {
+        return tx_depth / 2U;
+    }
+    if (tx_depth > 4U) {
+        return tx_depth - 4U;
+    }
+    return 2U;
+}
+
+static inline uint32_t qcombt_rx_rfr_watermark_words(uint32_t rx_depth)
+{
+    /* Leave 8 words (32 B / 100 us @ 3.2 Mbps) of hardware skid margin before RX FIFO overflow */
+    if (rx_depth > 12U) {
+        return rx_depth - 8U;
+    }
+    if (rx_depth > 4U) {
+        return rx_depth - 2U;
+    }
+    return 2U;
+}
+
 #ifdef __cplusplus
 }
 #endif
