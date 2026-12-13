@@ -563,8 +563,13 @@ static inline PDRIVER_CANCEL IoSetCancelRoutine(PIRP Irp, PDRIVER_CANCEL fn) {
 #define M_TX_FIFO_WATERMARK_EN  (1U << 30)
 #define M_TX_IRQ_WAIT_MASK      (M_TX_FIFO_WATERMARK_EN | M_CMD_DONE_EN | M_CMD_CANCEL_EN | M_CMD_ABORT_EN)
 #define M_TX_IRQ_DONE_MASK      (M_CMD_DONE_EN | M_CMD_CANCEL_EN | M_CMD_ABORT_EN)
+#define S_CMD_OVERRUN_EN        (1U << 1)
+#define S_CMD_FAILURE_EN        (1U << 3)
 #define S_CMD_CANCEL_EN         (1U << 4)
 #define S_CMD_ABORT_EN          (1U << 5)
+#define S_RX_FIFO_RD_ERR_EN     (1U << 24)
+#define S_RX_FIFO_WR_ERR_EN     (1U << 25)
+#define S_RX_ERR_MASK           (S_CMD_OVERRUN_EN | S_CMD_FAILURE_EN | S_RX_FIFO_RD_ERR_EN | S_RX_FIFO_WR_ERR_EN)
 #define S_RX_IRQ_ENABLE_MASK    0x0C00003FU
 #define GENI_M_IRQ_EN           (1U << 2)
 #define GENI_S_IRQ_EN           (1U << 3)
@@ -673,9 +678,23 @@ static void FlushLogFile(void) {
 /* ============================================================================
  * Device Extension, Packet Ring Buffers, and IRP Queues
  * ============================================================================ */
-#define RING_SLOTS      64U
+#define EVT_RING_SLOTS  128U
+#define MAX_EVT_BYTES   260U
+#define ACL_RING_SLOTS  128U
 #define MAX_PKT_BYTES   1280U
 #define MAX_PENDING_IRP 32U
+
+typedef struct _HCI_EVT_SLOT {
+    uint16_t Len;
+    uint8_t  Data[MAX_EVT_BYTES];
+} HCI_EVT_SLOT;
+
+typedef struct _HCI_EVT_RING {
+    HCI_EVT_SLOT Slots[EVT_RING_SLOTS];
+    uint32_t     Head;
+    uint32_t     Tail;
+    uint32_t     Count;
+} HCI_EVT_RING;
 
 typedef struct _HCI_PKT_SLOT {
     uint16_t Len;
@@ -683,7 +702,7 @@ typedef struct _HCI_PKT_SLOT {
 } HCI_PKT_SLOT;
 
 typedef struct _HCI_PKT_RING {
-    HCI_PKT_SLOT Slots[RING_SLOTS];
+    HCI_PKT_SLOT Slots[ACL_RING_SLOTS];
     uint32_t     Head;
     uint32_t     Tail;
     uint32_t     Count;
@@ -721,7 +740,7 @@ typedef struct _QCOMBT7850_EXT {
     IRP_QUEUE         TxQueue;
     IRP_QUEUE         EvtQueue;
     IRP_QUEUE         AclQueue;
-    HCI_PKT_RING      EvtRing;
+    HCI_EVT_RING      EvtRing;
     HCI_PKT_RING      AclRing;
 
     KEVENT            TxEvent;
@@ -736,6 +755,13 @@ typedef struct _QCOMBT7850_EXT {
     volatile uint32_t TxAbortCount;
     volatile uint32_t IrqCount;
     volatile uint32_t FallbackRxCount;
+    volatile uint32_t EvtDropCount;
+    volatile uint32_t AclDropCount;
+    volatile uint32_t RxErrCount;
+    volatile uint32_t RxResyncCount;
+    volatile uint32_t LogErrCount;
+    volatile LONG     PendingWakeAck;
+    volatile LONG     ResetRxParser;
     volatile LONG     DisplayOff;
     volatile LONG     LowPowerEpoch;
     PVOID             DispPowerReg;
@@ -1215,13 +1241,34 @@ static BOOLEAN GeniTxRawIrq(PQCOMBT7850_EXT ext, const uint8_t *pkt, uint32_t le
         }
 
         PVOID waits[2] = { &ext->StopEvent, &ext->TxIrqEvent };
-        LARGE_INTEGER to;
-        to.QuadPart = -500LL * 10000LL; /* 500 ms safety timeout */
-        NTSTATUS wst = KeWaitForMultipleObjects(2U, waits, WaitAny, Executive, KernelMode, FALSE, &to, NULL);
+        uint32_t stalledMs = 0;
+        while (!ext->Stopping) {
+            LARGE_INTEGER to;
+            to.QuadPart = -500LL * 10000LL; /* 500 ms wait slice */
+            NTSTATUS wst = KeWaitForMultipleObjects(2U, waits, WaitAny, Executive, KernelMode, FALSE, &to, NULL);
+            if (ext->Stopping) break;
+            if ((Rd32(se, SE_GENI_TX_FIFO_STATUS) & 0x0FFFFFFFU) < limit) break;
+            if (wst == STATUS_TIMEOUT) {
+                stalledMs += 500U;
+                if (stalledMs >= 2000U) break;
+                Wr32(se, SE_GENI_M_IRQ_CLEAR, M_TX_FIFO_WATERMARK_EN);
+                Wr32(se, SE_GENI_M_IRQ_EN, M_TX_IRQ_WAIT_MASK);
+            }
+        }
         Wr32(se, SE_GENI_M_IRQ_EN, 0U);
-        if (ext->Stopping || (wst == STATUS_TIMEOUT && (Rd32(se, SE_GENI_TX_FIFO_STATUS) & 0x0FFFFFFFU) >= limit)) {
+        if (ext->Stopping || (Rd32(se, SE_GENI_TX_FIFO_STATUS) & 0x0FFFFFFFU) >= limit) {
+            uint32_t ios = Rd32(se, SE_GENI_IOS);
+            uint32_t mSt = Rd32(se, SE_GENI_M_IRQ_STATUS);
             GeniStopTx(se);
-            __atomic_fetch_add(&ext->TxAbortCount, 1U, __ATOMIC_RELAXED);
+            uint32_t aborts = __atomic_fetch_add(&ext->TxAbortCount, 1U, __ATOMIC_RELAXED) + 1U;
+            if (!ext->Stopping && __atomic_fetch_add(&ext->LogErrCount, 1U, __ATOMIC_RELAXED) < 16U) {
+                LogLock();
+                LogStr("  [WARN] TX FIFO stall abort #"); LogU32(aborts);
+                LogStr(" len="); LogU32(len); LogStr(" off="); LogU32(offset);
+                LogStr(" ios="); LogHex32(ios); LogStr(" mSt="); LogHex32(mSt); LogStr("\r\n");
+                FlushLogFile();
+                LogUnlock();
+            }
             return FALSE;
         }
     }
@@ -1275,8 +1322,18 @@ static BOOLEAN GeniTxRawIrq(PQCOMBT7850_EXT ext, const uint8_t *pkt, uint32_t le
     }
 
     if (!done) {
+        uint32_t ios = Rd32(se, SE_GENI_IOS);
+        uint32_t mSt = Rd32(se, SE_GENI_M_IRQ_STATUS);
         GeniStopTx(se);
-        __atomic_fetch_add(&ext->TxAbortCount, 1U, __ATOMIC_RELAXED);
+        uint32_t aborts = __atomic_fetch_add(&ext->TxAbortCount, 1U, __ATOMIC_RELAXED) + 1U;
+        if (!ext->Stopping && __atomic_fetch_add(&ext->LogErrCount, 1U, __ATOMIC_RELAXED) < 16U) {
+            LogLock();
+            LogStr("  [WARN] TX DONE timeout abort #"); LogU32(aborts);
+            LogStr(" len="); LogU32(len); LogStr(" ios="); LogHex32(ios);
+            LogStr(" mSt="); LogHex32(mSt); LogStr("\r\n");
+            FlushLogFile();
+            LogUnlock();
+        }
         return FALSE;
     }
     Wr32(se, SE_GENI_M_IRQ_CLEAR, 0xFFFFFFFFU);
@@ -1566,7 +1623,9 @@ static NTSTATUS InitQca6490Hardware(PQCOMBT7850_EXT ext) {
     Wr32(se, SE_GENI_RX_PACKING_CFG1, PACKING_4X8_LSB_CFG1);
     Wr32(se, SE_GENI_BYTE_GRAN, 0U);
     Wr32(se, SE_GENI_TX_WATERMARK_REG, ext->TxWm);
-    Wr32(se, SE_GENI_RX_WATERMARK, 2U);
+    /* Match Linux mainline qcom_geni_serial.c (rx_wm=1): fire RX IRQ on every >=4B word so
+     * short HCI events (Command Complete / Status / BLE HID) never stall waiting on stale timeout. */
+    Wr32(se, SE_GENI_RX_WATERMARK, 1U);
     Wr32(se, SE_GENI_RX_RFR_WM, rfrWm);
     Wr32(se, SE_UART_MANUAL_RFR, 0U);
     Wr32(se, SE_UART_LOOPBACK_CFG, 0U);
@@ -1745,17 +1804,44 @@ static BOOLEAN QueueRemove(IRP_QUEUE *q, PIRP target) {
     return FALSE;
 }
 
-static BOOLEAN RingPush(HCI_PKT_RING *r, const uint8_t *data, uint32_t len) {
-    if (len > MAX_PKT_BYTES) return FALSE;
-    if (r->Count >= RING_SLOTS) {
-        /* Drop oldest slot on overflow to keep newest events flowing */
-        r->Head = (r->Head + 1U) % RING_SLOTS;
+static BOOLEAN EvtRingPush(HCI_EVT_RING *r, const uint8_t *data, uint32_t len, volatile uint32_t *dropCnt) {
+    if (len > MAX_EVT_BYTES) return FALSE;
+    if (r->Count >= EVT_RING_SLOTS) {
+        r->Head = (r->Head + 1U) % EVT_RING_SLOTS;
         r->Count--;
+        if (dropCnt) __atomic_fetch_add(dropCnt, 1U, __ATOMIC_RELAXED);
+    }
+    HCI_EVT_SLOT *s = &r->Slots[r->Tail];
+    s->Len = (uint16_t)len;
+    MemCopy(s->Data, data, len);
+    r->Tail = (r->Tail + 1U) % EVT_RING_SLOTS;
+    r->Count++;
+    return TRUE;
+}
+
+static BOOLEAN EvtRingPop(HCI_EVT_RING *r, uint8_t *out, uint32_t cap, uint32_t *lenOut) {
+    if (r->Count == 0U) return FALSE;
+    HCI_EVT_SLOT *s = &r->Slots[r->Head];
+    if (s->Len > cap) return FALSE;
+    *lenOut = s->Len;
+    MemCopy(out, s->Data, s->Len);
+    r->Head = (r->Head + 1U) % EVT_RING_SLOTS;
+    r->Count--;
+    return TRUE;
+}
+
+static BOOLEAN RingPush(HCI_PKT_RING *r, const uint8_t *data, uint32_t len, volatile uint32_t *dropCnt) {
+    if (len > MAX_PKT_BYTES) return FALSE;
+    if (r->Count >= ACL_RING_SLOTS) {
+        /* Drop oldest slot on overflow to keep newest packets flowing */
+        r->Head = (r->Head + 1U) % ACL_RING_SLOTS;
+        r->Count--;
+        if (dropCnt) __atomic_fetch_add(dropCnt, 1U, __ATOMIC_RELAXED);
     }
     HCI_PKT_SLOT *s = &r->Slots[r->Tail];
     s->Len = (uint16_t)len;
     MemCopy(s->Data, data, len);
-    r->Tail = (r->Tail + 1U) % RING_SLOTS;
+    r->Tail = (r->Tail + 1U) % ACL_RING_SLOTS;
     r->Count++;
     return TRUE;
 }
@@ -1766,7 +1852,7 @@ static BOOLEAN RingPop(HCI_PKT_RING *r, uint8_t *out, uint32_t cap, uint32_t *le
     if (s->Len > cap) return FALSE;
     *lenOut = s->Len;
     MemCopy(out, s->Data, s->Len);
-    r->Head = (r->Head + 1U) % RING_SLOTS;
+    r->Head = (r->Head + 1U) % ACL_RING_SLOTS;
     r->Count--;
     return TRUE;
 }
@@ -1821,7 +1907,16 @@ static VOID QcomBtTxThread(PVOID ctx) {
     for (;;) {
         if (ext->Stopping) break;
 
+        if (__atomic_exchange_n(&ext->PendingWakeAck, 0, __ATOMIC_ACQ_REL) != 0) {
+            static const uint8_t kWakeAck[1] = { 0xFCU };
+            (void)GeniTxRaw(ext, kWakeAck, 1U);
+        }
+
         for (;;) {
+            if (__atomic_exchange_n(&ext->PendingWakeAck, 0, __ATOMIC_ACQ_REL) != 0) {
+                static const uint8_t kWakeAck[1] = { 0xFCU };
+                (void)GeniTxRaw(ext, kWakeAck, 1U);
+            }
             KIRQL oldIrql = KeAcquireSpinLockRaiseToDpc(&ext->IoLock);
             PIRP irp = NULL;
             while (ext->TxQueue.Count > 0U) {
@@ -1858,6 +1953,18 @@ static VOID QcomBtTxThread(PVOID ctx) {
                     LogLock();
                     LogStr("  [QUIRK] Write_LE_Host_Support(0x0C6D): Simultaneous_LE_Host 1->0\r\n");
                     LogUnlock();
+                }
+                /* On HCI_Reset (0x0C03), flush stale queued RX rings and request H4 RX parser resync
+                 * so a corrupted partial frame can never swallow the HCI_Reset Command Complete. */
+                if (inCtx->Type == HciPacketCommand && dlen == 3U &&
+                    ext->TxScratch[1] == 0x03U && ext->TxScratch[2] == 0x0CU &&
+                    ext->TxScratch[3] == 0x00U) {
+                    KIRQL fIrql = KeAcquireSpinLockRaiseToDpc(&ext->IoLock);
+                    ext->EvtRing.Head = ext->EvtRing.Tail = ext->EvtRing.Count = 0U;
+                    ext->AclRing.Head = ext->AclRing.Tail = ext->AclRing.Count = 0U;
+                    KeReleaseSpinLock(&ext->IoLock, fIrql);
+                    __atomic_store_n(&ext->ResetRxParser, 1, __ATOMIC_RELEASE);
+                    KeSetEvent(&ext->RxEvent, IO_SERIAL_INCREMENT, FALSE);
                 }
 #if BT_VERBOSE_LOG
                 if (ext->LogTxCount < 80U) {
@@ -1923,8 +2030,11 @@ static VOID DeliverRxPacket(PQCOMBT7850_EXT ext, UCHAR pktType, const uint8_t *p
         }
     }
     if (!irp) {
-        HCI_PKT_RING *r = (pktType == HciPacketEvent) ? &ext->EvtRing : &ext->AclRing;
-        (void)RingPush(r, pkt, pktLen);
+        if (pktType == HciPacketEvent) {
+            (void)EvtRingPush(&ext->EvtRing, pkt, pktLen, &ext->EvtDropCount);
+        } else {
+            (void)RingPush(&ext->AclRing, pkt, pktLen, &ext->AclDropCount);
+        }
     }
     KeReleaseSpinLock(&ext->IoLock, oldIrql);
 
@@ -1937,8 +2047,9 @@ static VOID ProcessRxByte(PQCOMBT7850_EXT ext, uint8_t ch) {
     switch (ext->RxState) {
     case RX_STATE_IDLE:
         if (ch == 0xFDU) {
-            static const uint8_t kWakeAck[1] = { 0xFCU };
-            (void)GeniTxRaw(ext, kWakeAck, 1U);
+            /* Never block RX thread on UartTxMutex; delegate 0xFC wake ACK to TX worker. */
+            __atomic_store_n(&ext->PendingWakeAck, 1, __ATOMIC_RELEASE);
+            KeSetEvent(&ext->TxEvent, IO_SERIAL_INCREMENT, FALSE);
             return;
         }
         if (ch == 0xFCU || ch == 0xFEU) {
@@ -2095,14 +2206,42 @@ static VOID QcomBtRxThread(PVOID ctx) {
     }
 
     while (!ext->Stopping) {
+        if (__atomic_exchange_n(&ext->ResetRxParser, 0, __ATOMIC_ACQ_REL) != 0) {
+            ext->RxState = RX_STATE_IDLE;
+            ext->RxGot = 0U;
+            ext->RxNeed = 0U;
+        }
+        /* Ensure GENI S_CMD RX engine stays active (recover automatically if ever stopped) */
+        if ((Rd32(se, SE_GENI_STATUS) & S_GENI_CMD_ACTIVE) == 0U) {
+            Wr32(se, SE_GENI_S_IRQ_CLEAR, 0xFFFFFFFFU);
+            Wr32(se, SE_GENI_S_CMD0, UART_START_READ);
+            if (__atomic_fetch_add(&ext->LogErrCount, 1U, __ATOMIC_RELAXED) < 16U) {
+                LogLock();
+                LogStr("  [WARN] GENI RX engine inactive, restarted UART_START_READ\r\n");
+                FlushLogFile();
+                LogUnlock();
+            }
+        }
+
         uint32_t sIrq = Rd32(se, SE_GENI_S_IRQ_STATUS);
         uint32_t st = Rd32(se, SE_GENI_RX_FIFO_STATUS);
         uint32_t wc = st & 0x01FFFFFFU;
+        if ((sIrq & S_RX_ERR_MASK) != 0U) {
+            uint32_t errs = __atomic_fetch_add(&ext->RxErrCount, 1U, __ATOMIC_RELAXED) + 1U;
+            if (__atomic_fetch_add(&ext->LogErrCount, 1U, __ATOMIC_RELAXED) < 16U) {
+                LogLock();
+                LogStr("  [WARN] GENI RX error #"); LogU32(errs);
+                LogStr(" sIrq="); LogHex32(sIrq); LogStr(" st="); LogHex32(st); LogStr("\r\n");
+                FlushLogFile();
+                LogUnlock();
+            }
+        }
         if (wc == 0U) {
-            if (sIrq != 0U) Wr32(se, SE_GENI_S_IRQ_CLEAR, sIrq);
+            uint32_t clr = qcombt_rx_irq_clear_mask(sIrq, st);
+            if (clr != 0U) Wr32(se, SE_GENI_S_IRQ_CLEAR, clr);
             if (ext->IrqObj) {
                 /* Re-arm S_IRQ_EN after FIFO empty and sleep interrupt-driven (0% idle CPU!) */
-                Wr32(se, SE_GENI_S_IRQ_EN, 0x0C00003FU);
+                Wr32(se, SE_GENI_S_IRQ_EN, S_RX_IRQ_ENABLE_MASK);
                 if ((Rd32(se, SE_GENI_RX_FIFO_STATUS) & 0x01FFFFFFU) != 0U) {
                     continue;
                 }
@@ -2116,9 +2255,22 @@ static VOID QcomBtRxThread(PVOID ctx) {
                 LARGE_INTEGER to;
                 to.QuadPart = -(LONGLONG)waitMs * 10000LL;
                 NTSTATUS wst = KeWaitForMultipleObjects(2U, objs, 1U /* WaitAny */, Executive, KernelMode, FALSE, &to, NULL);
-                if (wst == STATUS_TIMEOUT &&
-                    (Rd32(se, SE_GENI_RX_FIFO_STATUS) & 0x01FFFFFFU) != 0U) {
-                    __atomic_fetch_add(&ext->FallbackRxCount, 1U, __ATOMIC_RELAXED);
+                if (wst == STATUS_TIMEOUT) {
+                    if ((Rd32(se, SE_GENI_RX_FIFO_STATUS) & 0x01FFFFFFU) != 0U) {
+                        __atomic_fetch_add(&ext->FallbackRxCount, 1U, __ATOMIC_RELAXED);
+                    } else if (ext->RxState != RX_STATE_IDLE) {
+                        /* A valid <=1280B H4 frame takes <=4ms @ 3.2 Mbps; idle >=1s mid-frame = desync */
+                        uint32_t rs = __atomic_fetch_add(&ext->RxResyncCount, 1U, __ATOMIC_RELAXED) + 1U;
+                        ext->RxState = RX_STATE_IDLE;
+                        ext->RxGot = 0U;
+                        ext->RxNeed = 0U;
+                        if (__atomic_fetch_add(&ext->LogErrCount, 1U, __ATOMIC_RELAXED) < 16U) {
+                            LogLock();
+                            LogStr("  [WARN] H4 RX mid-frame idle timeout, resynced #"); LogU32(rs); LogStr("\r\n");
+                            FlushLogFile();
+                            LogUnlock();
+                        }
+                    }
                 }
             } else if (idleSpin > 0U) {
                 idleSpin--;
@@ -2129,6 +2281,14 @@ static VOID QcomBtRxThread(PVOID ctx) {
             continue;
         }
         idleSpin = 50U;
+
+        /* Clear ONLY the pre-drain snapshot IRQ bits (and S_RX_FIFO_LAST only when RX_LAST=1)
+         * BEFORE draining the FIFO, so newly arriving S_RX_FIFO_LAST/WATERMARK IRQs during
+         * ProcessRxByte / IofCompleteRequest are NEVER wiped! */
+        {
+            uint32_t clr = qcombt_rx_irq_clear_mask(sIrq, st);
+            if (clr != 0U) Wr32(se, SE_GENI_S_IRQ_CLEAR, clr);
+        }
 
         uint32_t last = (st >> 31) & 1U;
         uint32_t lastValid = (st >> 28) & 7U;
@@ -2142,7 +2302,6 @@ static VOID QcomBtRxThread(PVOID ctx) {
             }
             rem -= n;
         }
-        Wr32(se, SE_GENI_S_IRQ_CLEAR, 0xFFFFFFFFU);
     }
     if (ext->IrqObj) {
         Wr32(se, SE_IRQ_EN, 0U);
@@ -2225,7 +2384,7 @@ static NTSTATUS QcomBtDispatchIoctl(PDEVICE_OBJECT fdo, PIRP irp) {
         }
         PBTHX_CAPABILITIES caps = (PBTHX_CAPABILITIES)outBuf;
         MemZero(caps, sizeof(*caps));
-        caps->MaxAclTransferInSize = 1025U;
+        caps->MaxAclTransferInSize = 1060U;
         caps->ScoSupport           = ScoSupportHCIBypass;
         caps->MaxScoChannels       = 1U;
         caps->IsDeviceIdleCapable  = FALSE;
@@ -2303,8 +2462,17 @@ static NTSTATUS QcomBtDispatchIoctl(PDEVICE_OBJECT fdo, PIRP irp) {
         BOOLEAN havePkt = FALSE;
 
         KIRQL oldIrql = KeAcquireSpinLockRaiseToDpc(&ext->IoLock);
-        HCI_PKT_RING *r = (pktType == HciPacketEvent) ? &ext->EvtRing : &ext->AclRing;
-        if (r->Count > 0U && RingPop(r, pktCopy, MAX_PKT_BYTES, &pktLen)) {
+        BOOLEAN popped = FALSE;
+        if (pktType == HciPacketEvent) {
+            if (ext->EvtRing.Count > 0U && EvtRingPop(&ext->EvtRing, pktCopy, MAX_PKT_BYTES, &pktLen)) {
+                popped = TRUE;
+            }
+        } else {
+            if (ext->AclRing.Count > 0U && RingPop(&ext->AclRing, pktCopy, MAX_PKT_BYTES, &pktLen)) {
+                popped = TRUE;
+            }
+        }
+        if (popped) {
             havePkt = TRUE;
         } else {
             IRP_QUEUE *q = (pktType == HciPacketEvent) ? &ext->EvtQueue : &ext->AclQueue;
@@ -2502,7 +2670,7 @@ static NTSTATUS QcomBtPnp(PDEVICE_OBJECT fdo, PIRP irp) {
                     }
                     LogLock();
                     LogStr("  UART14 IRQ connect st="); LogHex32((uint32_t)ist);
-                    LogStr(ext->IrqObj ? " (IRQ-driven TX+RX, RT workers, 5s/30s adaptive watchdog)\r\n" : " (poll fallback)\r\n");
+                    LogStr(ext->IrqObj ? " (IRQ-driven TX+RX, rx_wm=1, rfr=half, RT workers, 1s/30s adaptive watchdog)\r\n" : " (poll fallback)\r\n");
                     FlushLogFile();
                     LogUnlock();
                 }
@@ -2663,7 +2831,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
     }
     KeInitializeEvent(&g_LogMutex, SynchronizationEvent, TRUE);
     LogLock();
-    LogStr("=== QcomBt7850.sys v2.1.4.0 (ARM64 WDM BTHX LowerFilter, IRQ-Driven TX+RX, RT Workers) DriverEntry ===\r\n");
+    LogStr("=== QcomBt7850.sys v2.1.5.0 (ARM64 WDM BTHX LowerFilter, IRQ-Driven TX+RX, H4 Resync) DriverEntry ===\r\n");
     FlushLogFile();
     LogUnlock();
 
