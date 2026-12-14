@@ -1,5 +1,5 @@
 /*
- * QcomBtRxPolicy.h - Pure-C UART14 RX fallback timeout policy for QcomBt7850.
+ * QcomBtRxPolicy.h - Pure-C UART14 RX fallback timeout & IRQ acknowledgement policy for QcomBt7850.
  *
  * Host unit-testable (zero WDM dependencies).
  */
@@ -15,32 +15,56 @@ extern "C" {
 #define QCOMBT_S_RX_FIFO_WATERMARK_BIT (1U << 26)
 #define QCOMBT_S_RX_FIFO_LAST_BIT      (1U << 27)
 #define QCOMBT_RX_FIFO_LAST_STATUS_BIT (1U << 31)
+/* Bits 0..5 (CMD_DONE/OVERRUN/FAILURE/etc.), 24..25 (RX_FIFO_RD/WR_ERR), 26 (WATERMARK), 27 (LAST) */
+#define QCOMBT_S_RX_IRQ_ENABLE_MASK    0x0F00003FU
 
-static inline uint32_t qcombt_rx_fallback_timeout_ms(
+#define QCOMBT_RECOVERY_WINDOW_100NS   640000ULL   /* 64 ms */
+#define QCOMBT_ACTIVE_WINDOW_100NS     640000ULL   /* 64 ms */
+#define QCOMBT_H4_RESYNC_IDLE_100NS    10000000ULL /* 1000 ms */
+
+/* Time-limited RX watchdog policy (eliminates permanent sticky 100 ms degradation):
+ * - Disconnected IRQ: 2 ms tight polling fallback.
+ * - Missed-IRQ fast recovery window (64 ms after fallback caught unread FIFO bytes): 2 ms,
+ *   automatically restoring normal IRQ-driven waits once the window expires.
+ * - Active traffic window (64 ms after last received byte): 16 ms tight safety guard.
+ * - Initial pre-first-IRQ window: 500 ms.
+ * - Screen-off idle: 30000 ms (0.03 Hz).
+ * - Screen-on idle: 1000 ms (strictly < Windows 2-4s HCI command timeout). */
+static inline uint32_t qcombt_rx_wait_timeout_ms(
     int irq_connected,
-    uint32_t irq_count,
-    uint32_t fallback_rx_count,
+    int seen_irq,
     int display_off,
-    int low_power_epoch)
+    uint64_t now_100ns,
+    uint64_t active_until_100ns,
+    uint64_t fast_until_100ns)
 {
     if (!irq_connected) {
         return 2U;
     }
-    /* Self-heal: if a fallback timeout ever caught unread FIFO bytes, stay tight at 100 ms */
-    if (fallback_rx_count > 0U) {
-        return 100U;
+    if (now_100ns < fast_until_100ns) {
+        return 2U;
     }
-    /* Initial verification window until the first hardware UART14 IRQ has fired */
-    if (irq_count == 0U) {
+    if (now_100ns < active_until_100ns) {
+        return 16U;
+    }
+    if (!seen_irq) {
         return 500U;
     }
-    /* Proven IRQ-driven RX (GENI UART14 GIC_SPI 461):
-     *  - Screen-off / Modern Standby: 30s safety watchdog (0.03 Hz)
-     *  - Screen-on active:            1s safety watchdog (strictly < Windows 2-4s HCI cmd timeout) */
-    if (display_off || low_power_epoch) {
+    if (display_off) {
         return 30000U;
     }
     return 1000U;
+}
+
+static inline int qcombt_should_resync_h4(
+    int rx_in_frame,
+    uint64_t now_100ns,
+    uint64_t last_byte_100ns)
+{
+    if (!rx_in_frame || last_byte_100ns == 0ULL || now_100ns < last_byte_100ns) {
+        return 0;
+    }
+    return (now_100ns - last_byte_100ns) >= QCOMBT_H4_RESYNC_IDLE_100NS ? 1 : 0;
 }
 
 static inline uint32_t qcombt_tx_watermark_words(uint32_t tx_depth)
@@ -67,15 +91,12 @@ static inline uint32_t qcombt_rx_rfr_watermark_words(uint32_t rx_depth)
     return 2U;
 }
 
-/* Compute exact SE_GENI_S_IRQ_CLEAR mask from pre-drain snapshots so newly arriving
- * S_RX_FIFO_LAST / S_RX_FIFO_WATERMARK interrupts are never blindly wiped. */
-static inline uint32_t qcombt_rx_irq_clear_mask(uint32_t s_irq_status, uint32_t rx_fifo_status)
+/* Acknowledge all captured, handled secondary RX IRQ sources independently of FIFO RX_LAST
+ * metadata (matching Linux qcom_geni_serial.c so a latched S_RX_FIFO_LAST when RX_LAST=0
+ * never stays pending and triggers an IRQ storm / empty wake loop). */
+static inline uint32_t qcombt_rx_irq_clear_mask(uint32_t s_irq_status)
 {
-    uint32_t clr = s_irq_status;
-    if ((rx_fifo_status & QCOMBT_RX_FIFO_LAST_STATUS_BIT) == 0U) {
-        clr &= ~QCOMBT_S_RX_FIFO_LAST_BIT;
-    }
-    return clr;
+    return s_irq_status & QCOMBT_S_RX_IRQ_ENABLE_MASK;
 }
 
 #ifdef __cplusplus

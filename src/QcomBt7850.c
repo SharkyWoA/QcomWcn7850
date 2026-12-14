@@ -366,6 +366,7 @@ __declspec(dllimport) KIRQL    KeAcquireSpinLockRaiseToDpc(KSPIN_LOCK *SpinLock)
 __declspec(dllimport) VOID     KeReleaseSpinLock(KSPIN_LOCK *SpinLock, KIRQL NewIrql);
 __declspec(dllimport) VOID     KeInitializeEvent(PKEVENT Event, ULONG Type, BOOLEAN State);
 __declspec(dllimport) LONG     KeSetEvent(PKEVENT Event, LONG Increment, BOOLEAN Wait);
+__declspec(dllimport) LARGE_INTEGER KeQueryPerformanceCounter(PLARGE_INTEGER PerformanceFrequency);
 __declspec(dllimport) PVOID    KeGetCurrentThread(VOID);
 __declspec(dllimport) LONG     KeSetPriorityThread(PVOID Thread, LONG Priority);
 __declspec(dllimport) NTSTATUS IoCreateDevice(PDRIVER_OBJECT DriverObject, ULONG DeviceExtensionSize, PUNICODE_STRING DeviceName, ULONG DeviceType, ULONG DeviceCharacteristics, BOOLEAN Exclusive, PDEVICE_OBJECT *DeviceObject);
@@ -570,7 +571,7 @@ static inline PDRIVER_CANCEL IoSetCancelRoutine(PIRP Irp, PDRIVER_CANCEL fn) {
 #define S_RX_FIFO_RD_ERR_EN     (1U << 24)
 #define S_RX_FIFO_WR_ERR_EN     (1U << 25)
 #define S_RX_ERR_MASK           (S_CMD_OVERRUN_EN | S_CMD_FAILURE_EN | S_RX_FIFO_RD_ERR_EN | S_RX_FIFO_WR_ERR_EN)
-#define S_RX_IRQ_ENABLE_MASK    0x0C00003FU
+#define S_RX_IRQ_ENABLE_MASK    QCOMBT_S_RX_IRQ_ENABLE_MASK
 #define GENI_M_IRQ_EN           (1U << 2)
 #define GENI_S_IRQ_EN           (1U << 3)
 #define UART_CTS_MASK           (1U << 1)
@@ -763,9 +764,7 @@ typedef struct _QCOMBT7850_EXT {
     volatile LONG     PendingWakeAck;
     volatile LONG     ResetRxParser;
     volatile LONG     DisplayOff;
-    volatile LONG     LowPowerEpoch;
     PVOID             DispPowerReg;
-    PVOID             LpePowerReg;
     PVOID             TxThreadObj;
     PVOID             RxThreadObj;
 
@@ -773,6 +772,7 @@ typedef struct _QCOMBT7850_EXT {
     uint8_t           RxPktType;
     uint32_t          RxGot;
     uint32_t          RxNeed;
+    uint32_t          RxStage[256]; /* hardware FIFO snapshot drained BEFORE BTHPORT IRP completions */
     uint8_t           RxPktBuf[MAX_PKT_BYTES];
     uint8_t           TxScratch[1280];
     uint8_t           ReadScratch[MAX_PKT_BYTES]; /* READ_HCI packet copy, owned via ReadScratchBusy */
@@ -2166,9 +2166,16 @@ static BOOLEAN QcomBtRxIsr(PKINTERRUPT Interrupt, PVOID ServiceContext) {
 static const BT_GUID kBtGuidConsoleDisplayState = {
     0x6fe69556U, 0x704aU, 0x47a0U, { 0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47 }
 };
-static const BT_GUID kBtGuidLowPowerEpoch = {
-    0x81cd32e0U, 0x7833U, 0x44f3U, { 0x87, 0x37, 0x70, 0x81, 0xf3, 0x8d, 0x1f, 0x70 }
-};
+
+static inline uint64_t QcomBtNow100ns(void) {
+    LARGE_INTEGER freq;
+    freq.QuadPart = 0;
+    LARGE_INTEGER cnt = KeQueryPerformanceCounter(&freq);
+    if (freq.QuadPart <= 0 || cnt.QuadPart <= 0) return 0ULL;
+    uint64_t c = (uint64_t)cnt.QuadPart;
+    uint64_t f = (uint64_t)freq.QuadPart;
+    return (c / f) * 10000000ULL + ((c % f) * 10000000ULL) / f;
+}
 
 static NTSTATUS QcomBtDispPowerCb(const BT_GUID *SettingGuid, PVOID Value, ULONG ValueLength, PVOID Context) {
     (void)SettingGuid;
@@ -2181,21 +2188,13 @@ static NTSTATUS QcomBtDispPowerCb(const BT_GUID *SettingGuid, PVOID Value, ULONG
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS QcomBtLpePowerCb(const BT_GUID *SettingGuid, PVOID Value, ULONG ValueLength, PVOID Context) {
-    (void)SettingGuid;
-    PQCOMBT7850_EXT ext = (PQCOMBT7850_EXT)Context;
-    if (!ext || !Value || ValueLength < sizeof(ULONG)) return STATUS_SUCCESS;
-    LONG lpe = (*(const ULONG *)Value != 0U) ? 1 : 0;
-    if (__atomic_exchange_n(&ext->LowPowerEpoch, lpe, __ATOMIC_ACQ_REL) != lpe && lpe == 0) {
-        KeSetEvent(&ext->RxEvent, IO_NO_INCREMENT, FALSE);
-    }
-    return STATUS_SUCCESS;
-}
-
 static VOID QcomBtRxThread(PVOID ctx) {
     PQCOMBT7850_EXT ext = (PQCOMBT7850_EXT)ctx;
     volatile uint8_t *se = ext->Se;
     uint32_t idleSpin = 0;
+    uint64_t lastByte100ns = 0ULL;
+    uint64_t activeUntil100ns = 0ULL;
+    uint64_t fastUntil100ns = 0ULL;
     (void)KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);
 
     /* Ensure GENI S_IRQ (RX) is armed when IRQ connected; SE_IRQ_EN already routes M+S to GIC */
@@ -2215,29 +2214,30 @@ static VOID QcomBtRxThread(PVOID ctx) {
         if ((Rd32(se, SE_GENI_STATUS) & S_GENI_CMD_ACTIVE) == 0U) {
             Wr32(se, SE_GENI_S_IRQ_CLEAR, 0xFFFFFFFFU);
             Wr32(se, SE_GENI_S_CMD0, UART_START_READ);
-            if (__atomic_fetch_add(&ext->LogErrCount, 1U, __ATOMIC_RELAXED) < 16U) {
-                LogLock();
-                LogStr("  [WARN] GENI RX engine inactive, restarted UART_START_READ\r\n");
-                FlushLogFile();
-                LogUnlock();
+            if (ext->RxState != RX_STATE_IDLE) {
+                ext->RxState = RX_STATE_IDLE;
+                ext->RxGot = 0U;
+                ext->RxNeed = 0U;
+                __atomic_fetch_add(&ext->RxResyncCount, 1U, __ATOMIC_RELAXED);
             }
+            __atomic_fetch_add(&ext->RxErrCount, 1U, __ATOMIC_RELAXED);
         }
 
         uint32_t sIrq = Rd32(se, SE_GENI_S_IRQ_STATUS);
         uint32_t st = Rd32(se, SE_GENI_RX_FIFO_STATUS);
         uint32_t wc = st & 0x01FFFFFFU;
         if ((sIrq & S_RX_ERR_MASK) != 0U) {
-            uint32_t errs = __atomic_fetch_add(&ext->RxErrCount, 1U, __ATOMIC_RELAXED) + 1U;
-            if (__atomic_fetch_add(&ext->LogErrCount, 1U, __ATOMIC_RELAXED) < 16U) {
-                LogLock();
-                LogStr("  [WARN] GENI RX error #"); LogU32(errs);
-                LogStr(" sIrq="); LogHex32(sIrq); LogStr(" st="); LogHex32(st); LogStr("\r\n");
-                FlushLogFile();
-                LogUnlock();
+            __atomic_fetch_add(&ext->RxErrCount, 1U, __ATOMIC_RELAXED);
+            if ((sIrq & (S_CMD_OVERRUN_EN | S_RX_FIFO_WR_ERR_EN)) != 0U && ext->RxState != RX_STATE_IDLE) {
+                /* Confirmed overrun/write-err invalidates any in-progress H4 frame */
+                ext->RxState = RX_STATE_IDLE;
+                ext->RxGot = 0U;
+                ext->RxNeed = 0U;
+                __atomic_fetch_add(&ext->RxResyncCount, 1U, __ATOMIC_RELAXED);
             }
         }
         if (wc == 0U) {
-            uint32_t clr = qcombt_rx_irq_clear_mask(sIrq, st);
+            uint32_t clr = qcombt_rx_irq_clear_mask(sIrq);
             if (clr != 0U) Wr32(se, SE_GENI_S_IRQ_CLEAR, clr);
             if (ext->IrqObj) {
                 /* Re-arm S_IRQ_EN after FIFO empty and sleep interrupt-driven (0% idle CPU!) */
@@ -2246,30 +2246,29 @@ static VOID QcomBtRxThread(PVOID ctx) {
                     continue;
                 }
                 PVOID objs[2] = { &ext->StopEvent, &ext->RxEvent };
-                uint32_t waitMs = qcombt_rx_fallback_timeout_ms(
+                uint64_t now100 = QcomBtNow100ns();
+                uint32_t waitMs = qcombt_rx_wait_timeout_ms(
                     1,
-                    __atomic_load_n(&ext->IrqCount, __ATOMIC_ACQUIRE),
-                    __atomic_load_n(&ext->FallbackRxCount, __ATOMIC_ACQUIRE),
+                    __atomic_load_n(&ext->IrqCount, __ATOMIC_ACQUIRE) != 0U ? 1 : 0,
                     __atomic_load_n(&ext->DisplayOff, __ATOMIC_ACQUIRE) ? 1 : 0,
-                    __atomic_load_n(&ext->LowPowerEpoch, __ATOMIC_ACQUIRE) ? 1 : 0);
+                    now100,
+                    activeUntil100ns,
+                    fastUntil100ns);
                 LARGE_INTEGER to;
                 to.QuadPart = -(LONGLONG)waitMs * 10000LL;
                 NTSTATUS wst = KeWaitForMultipleObjects(2U, objs, 1U /* WaitAny */, Executive, KernelMode, FALSE, &to, NULL);
                 if (wst == STATUS_TIMEOUT) {
+                    uint64_t wake100 = QcomBtNow100ns();
                     if ((Rd32(se, SE_GENI_RX_FIFO_STATUS) & 0x01FFFFFFU) != 0U) {
                         __atomic_fetch_add(&ext->FallbackRxCount, 1U, __ATOMIC_RELAXED);
-                    } else if (ext->RxState != RX_STATE_IDLE) {
-                        /* A valid <=1280B H4 frame takes <=4ms @ 3.2 Mbps; idle >=1s mid-frame = desync */
-                        uint32_t rs = __atomic_fetch_add(&ext->RxResyncCount, 1U, __ATOMIC_RELAXED) + 1U;
+                        /* Temporary 64 ms fast-recovery window (never sticky 100 ms!) */
+                        fastUntil100ns = wake100 + QCOMBT_RECOVERY_WINDOW_100NS;
+                    } else if (qcombt_should_resync_h4(ext->RxState != RX_STATE_IDLE ? 1 : 0, wake100, lastByte100ns)) {
+                        /* Genuine >=1s elapsed mid-frame idle (independent of 2ms/16ms short watchdogs) */
+                        __atomic_fetch_add(&ext->RxResyncCount, 1U, __ATOMIC_RELAXED);
                         ext->RxState = RX_STATE_IDLE;
                         ext->RxGot = 0U;
                         ext->RxNeed = 0U;
-                        if (__atomic_fetch_add(&ext->LogErrCount, 1U, __ATOMIC_RELAXED) < 16U) {
-                            LogLock();
-                            LogStr("  [WARN] H4 RX mid-frame idle timeout, resynced #"); LogU32(rs); LogStr("\r\n");
-                            FlushLogFile();
-                            LogUnlock();
-                        }
                     }
                 }
             } else if (idleSpin > 0U) {
@@ -2282,25 +2281,34 @@ static VOID QcomBtRxThread(PVOID ctx) {
         }
         idleSpin = 50U;
 
-        /* Clear ONLY the pre-drain snapshot IRQ bits (and S_RX_FIFO_LAST only when RX_LAST=1)
-         * BEFORE draining the FIFO, so newly arriving S_RX_FIFO_LAST/WATERMARK IRQs during
-         * ProcessRxByte / IofCompleteRequest are NEVER wiped! */
+        /* Acknowledge captured secondary RX IRQ bits BEFORE draining the FIFO */
         {
-            uint32_t clr = qcombt_rx_irq_clear_mask(sIrq, st);
+            uint32_t clr = qcombt_rx_irq_clear_mask(sIrq);
             if (clr != 0U) Wr32(se, SE_GENI_S_IRQ_CLEAR, clr);
+        }
+
+        /* Drain ALL available hardware FIFO words into RxStage[] FIRST and re-arm S_IRQ_EN
+         * immediately so BTHPORT IofCompleteRequest() callbacks never hold hardware FIFO
+         * words hostage with RX interrupts masked! */
+        uint32_t take = (wc <= 256U) ? wc : 256U;
+        for (uint32_t w = 0; w < take; w++) {
+            ext->RxStage[w] = Rd32(se, SE_GENI_RX_FIFOn);
+        }
+        lastByte100ns = QcomBtNow100ns();
+        activeUntil100ns = lastByte100ns + QCOMBT_ACTIVE_WINDOW_100NS;
+
+        if (ext->IrqObj && !ext->Stopping) {
+            Wr32(se, SE_GENI_S_IRQ_EN, S_RX_IRQ_ENABLE_MASK);
         }
 
         uint32_t last = (st >> 31) & 1U;
         uint32_t lastValid = (st >> 28) & 7U;
-        uint32_t totalBytes = 4U * (wc - 1U) + ((last && lastValid) ? lastValid : 4U);
-        uint32_t rem = totalBytes;
-        for (uint32_t w = 0; w < wc && !ext->Stopping; w++) {
-            uint32_t word = Rd32(se, SE_GENI_RX_FIFOn);
-            uint32_t n = (rem >= 4U) ? 4U : rem;
+        for (uint32_t w = 0; w < take && !ext->Stopping; w++) {
+            uint32_t word = ext->RxStage[w];
+            uint32_t n = ((w + 1U == wc) && last && lastValid && lastValid < 4U) ? lastValid : 4U;
             for (uint32_t b = 0; b < n; b++) {
                 ProcessRxByte(ext, (uint8_t)((word >> (b * 8U)) & 0xFFU));
             }
-            rem -= n;
         }
     }
     if (ext->IrqObj) {
@@ -2571,10 +2579,6 @@ static VOID QcomBtStopHw(PQCOMBT7850_EXT ext) {
         (void)PoUnregisterPowerSettingCallback(ext->DispPowerReg);
         ext->DispPowerReg = NULL;
     }
-    if (ext->LpePowerReg) {
-        (void)PoUnregisterPowerSettingCallback(ext->LpePowerReg);
-        ext->LpePowerReg = NULL;
-    }
     if (ext->Se) {
         Wr32(ext->Se, SE_IRQ_EN, 0U);
         Wr32(ext->Se, SE_GENI_M_IRQ_EN, 0U);
@@ -2647,6 +2651,25 @@ static NTSTATUS QcomBtPnp(PDEVICE_OBJECT fdo, PIRP irp) {
     if (mn == IRP_MN_START_DEVICE) {
         NTSTATUS st = QcomBtSendIrpSync(ext->LowerDevice, irp);
         if (NT_SUCCESS(st) && !ext->HwReady) {
+            /* Reset notification/sync events and RX parser/rings cleanly so PnP STOP->START
+             * never leaves StopEvent permanently signaled (which caused RT workers to spin!) */
+            KeInitializeEvent(&ext->TxEvent,    SynchronizationEvent, FALSE);
+            KeInitializeEvent(&ext->TxIrqEvent, SynchronizationEvent, FALSE);
+            KeInitializeEvent(&ext->RxEvent,    SynchronizationEvent, FALSE);
+            KeInitializeEvent(&ext->StopEvent,  NotificationEvent,    FALSE);
+            {
+                KIRQL oldIrql = KeAcquireSpinLockRaiseToDpc(&ext->IoLock);
+                ext->EvtRing.Head = ext->EvtRing.Tail = ext->EvtRing.Count = 0U;
+                ext->AclRing.Head = ext->AclRing.Tail = ext->AclRing.Count = 0U;
+                KeReleaseSpinLock(&ext->IoLock, oldIrql);
+            }
+            ext->IrqCount = 0U;
+            ext->DisplayOff = 0;
+            ext->PendingWakeAck = 0;
+            ext->ResetRxParser = 0;
+            ext->RxState = RX_STATE_IDLE;
+            ext->RxGot = 0U;
+            ext->RxNeed = 0U;
             ext->Stopping = 0;
             st = InitQca6490Hardware(ext);
             if (NT_SUCCESS(st)) {
@@ -2670,14 +2693,20 @@ static NTSTATUS QcomBtPnp(PDEVICE_OBJECT fdo, PIRP irp) {
                     }
                     LogLock();
                     LogStr("  UART14 IRQ connect st="); LogHex32((uint32_t)ist);
-                    LogStr(ext->IrqObj ? " (IRQ-driven TX+RX, rx_wm=1, rfr=half, RT workers, 1s/30s adaptive watchdog)\r\n" : " (poll fallback)\r\n");
+                    LogStr(ext->IrqObj ? " (IRQ-driven TX+RX, staged FIFO, 2/16ms active recovery, RT workers)\r\n" : " (poll fallback)\r\n");
                     FlushLogFile();
                     LogUnlock();
                 }
-                (void)PoRegisterPowerSettingCallback(NULL, &kBtGuidConsoleDisplayState,
-                                                     QcomBtDispPowerCb, ext, &ext->DispPowerReg);
-                (void)PoRegisterPowerSettingCallback(NULL, &kBtGuidLowPowerEpoch,
-                                                     QcomBtLpePowerCb, ext, &ext->LpePowerReg);
+                {
+                    NTSTATUS dpSt = PoRegisterPowerSettingCallback(NULL, &kBtGuidConsoleDisplayState,
+                                                                   QcomBtDispPowerCb, ext, &ext->DispPowerReg);
+                    if (!NT_SUCCESS(dpSt)) {
+                        LogLock();
+                        LogStr("  [WARN] DisplayState power callback reg failed st="); LogHex32((uint32_t)dpSt); LogStr("\r\n");
+                        FlushLogFile();
+                        LogUnlock();
+                    }
+                }
                 NTSTATUS t1 = SpawnWorker(QcomBtTxThread, ext, &ext->TxThreadObj);
                 NTSTATUS t2 = SpawnWorker(QcomBtRxThread, ext, &ext->RxThreadObj);
                 if (!NT_SUCCESS(t1) || !NT_SUCCESS(t2)) {
@@ -2831,7 +2860,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
     }
     KeInitializeEvent(&g_LogMutex, SynchronizationEvent, TRUE);
     LogLock();
-    LogStr("=== QcomBt7850.sys v2.1.5.0 (ARM64 WDM BTHX LowerFilter, IRQ-Driven TX+RX, H4 Resync) DriverEntry ===\r\n");
+    LogStr("=== QcomBt7850.sys v2.1.6.0 (ARM64 WDM BTHX LowerFilter, Staged-FIFO IRQ TX+RX, Non-Sticky Recovery) DriverEntry ===\r\n");
     FlushLogFile();
     LogUnlock();
 
