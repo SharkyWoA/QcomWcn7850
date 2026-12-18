@@ -2281,18 +2281,17 @@ static VOID QcomBtRxThread(PVOID ctx) {
         }
         idleSpin = 50U;
 
-        /* Acknowledge captured secondary RX IRQ bits BEFORE draining the FIFO */
-        {
-            uint32_t clr = qcombt_rx_irq_clear_mask(sIrq);
-            if (clr != 0U) Wr32(se, SE_GENI_S_IRQ_CLEAR, clr);
-        }
-
-        /* Drain ALL available hardware FIFO words into RxStage[] FIRST and re-arm S_IRQ_EN
-         * immediately so BTHPORT IofCompleteRequest() callbacks never hold hardware FIFO
-         * words hostage with RX interrupts masked! */
+        /* Drain ALL available hardware FIFO words into RxStage[] FIRST, THEN clear
+         * level-sensitive S_RX_FIFO_WATERMARK / S_RX_FIFO_LAST (matching Linux qcom_geni_serial.c)
+         * and re-arm S_IRQ_EN immediately so BTHPORT callbacks never stall RX interrupts. */
         uint32_t take = (wc <= 256U) ? wc : 256U;
         for (uint32_t w = 0; w < take; w++) {
             ext->RxStage[w] = Rd32(se, SE_GENI_RX_FIFOn);
+        }
+        {
+            uint32_t postIrq = Rd32(se, SE_GENI_S_IRQ_STATUS);
+            uint32_t clr = qcombt_rx_irq_clear_mask(sIrq | postIrq);
+            if (clr != 0U) Wr32(se, SE_GENI_S_IRQ_CLEAR, clr);
         }
         lastByte100ns = QcomBtNow100ns();
         activeUntil100ns = lastByte100ns + QCOMBT_ACTIVE_WINDOW_100NS;

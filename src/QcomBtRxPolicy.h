@@ -19,7 +19,7 @@ extern "C" {
 #define QCOMBT_S_RX_IRQ_ENABLE_MASK    0x0F00003FU
 
 #define QCOMBT_RECOVERY_WINDOW_100NS   640000ULL   /* 64 ms */
-#define QCOMBT_ACTIVE_WINDOW_100NS     640000ULL   /* 64 ms */
+#define QCOMBT_ACTIVE_WINDOW_100NS     20000000ULL /* 2000 ms (keeps BLE HID mice responsive across brief pauses) */
 #define QCOMBT_H4_RESYNC_IDLE_100NS    10000000ULL /* 1000 ms */
 
 /* Time-limited RX watchdog policy (eliminates permanent sticky 100 ms degradation):
